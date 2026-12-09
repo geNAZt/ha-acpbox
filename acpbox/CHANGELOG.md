@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2
+
+- Fix Home Assistant Supervisor schema validation (`expected a URL`) by omitting unset optional fields (such as `google_gemini_base_url`) from default `options` in `config.yaml` instead of defaulting them to empty strings.
+
 ## 0.1.0
 
 - Initial release of the ACPBox (Google Antigravity) Home Assistant App.
