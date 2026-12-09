@@ -1,0 +1,8 @@
+#!/command/with-contenv bashio
+set -euo pipefail
+
+mkdir -p /data/run
+rm -f /data/run/dbus.sock
+
+bashio::log.info "Starting session D-Bus daemon at /data/run/dbus.sock..."
+exec dbus-daemon --session --address="unix:path=/data/run/dbus.sock" --nofork

@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+set -u
+
+export HOME="/data/home"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=/data/run/dbus.sock"
+
+AUTH_MODE="oauth"
+if [ -f /data/options.json ]; then
+    AUTH_MODE="$(jq -r '.auth_mode // "oauth"' /data/options.json 2>/dev/null || echo "oauth")"
+fi
+
+AGY_VERSION="$(/usr/local/bin/agy --version 2>/dev/null || echo "unknown")"
+HOST_NAME="$(hostname 2>/dev/null || echo "localhost")"
+
+print_banner() {
+    clear || true
+    echo "============================================================"
+    echo "  ACPBox (Google Antigravity) - Home Assistant Console"
+    echo "============================================================"
+    echo "  Antigravity CLI : ${AGY_VERSION}"
+    echo "  Auth Mode       : ${AUTH_MODE}"
+    echo "  OpenAI Base URL : http://${HOST_NAME}:8080/v1"
+    echo "  Local Test URL  : http://127.0.0.1:8080/v1"
+    echo "============================================================"
+    echo ""
+}
+
+while true; do
+    print_banner
+    echo "Choose an action:"
+    echo "  1) Sign in to Google Antigravity (agy acp --login)"
+    echo "  2) Check available models via ACPBox (/v1/models)"
+    echo "  3) Check Antigravity quota usage (agy usage)"
+    echo "  4) Open interactive shell (bash)"
+    echo "  5) Exit"
+    echo ""
+    printf "Selection [1-5]: "
+    read -r choice || exit 0
+    echo ""
+
+    case "${choice}" in
+        1)
+            echo "Running: agy acp --login"
+            echo "Follow the URL and paste the authorization code below."
+            echo "------------------------------------------------------------"
+            /usr/local/bin/agy acp --login || true
+            echo ""
+            echo "Note: If ACPBox already started before login, restart the app"
+            echo "or check option 2 to verify /v1/models."
+            printf "Press Enter to return to menu..."
+            read -r _ || true
+            ;;
+        2)
+            echo "GET http://127.0.0.1:8080/v1/models"
+            echo "------------------------------------------------------------"
+            if resp="$(curl -fsS http://127.0.0.1:8080/v1/models 2>&1)"; then
+                echo "${resp}" | jq . 2>/dev/null || echo "${resp}"
+            else
+                echo "Request failed:"
+                echo "${resp}"
+            fi
+            echo ""
+            printf "Press Enter to return to menu..."
+            read -r _ || true
+            ;;
+        3)
+            echo "Running: agy usage"
+            echo "------------------------------------------------------------"
+            /usr/local/bin/agy usage || true
+            echo ""
+            printf "Press Enter to return to menu..."
+            read -r _ || true
+            ;;
+        4)
+            echo "Launching bash (HOME=${HOME}). Type 'exit' to return."
+            bash || true
+            ;;
+        5)
+            echo "Goodbye."
+            exit 0
+            ;;
+        *)
+            echo "Invalid selection: ${choice}"
+            sleep 1
+            ;;
+    esac
+done

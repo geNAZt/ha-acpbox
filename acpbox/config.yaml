@@ -1,0 +1,56 @@
+name: "ACPBox (Google Antigravity)"
+version: "0.1.0"
+slug: "acpbox"
+description: "OpenAI-compatible HTTP API gateway powered by ACPBox and Google Antigravity (agy acp)"
+url: "https://github.com/geNAZt/ha-acpbox"
+arch:
+  - amd64
+  - aarch64
+startup: "services"
+boot: "auto"
+init: false
+ingress: true
+ingress_port: 7681
+panel_icon: "mdi:robot-outline"
+panel_title: "ACPBox"
+ports:
+  "8080/tcp": 8080
+ports_description:
+  "8080/tcp": "ACPBox OpenAI-compatible HTTP API"
+map:
+  - type: addon_config
+    read_only: false
+options:
+  auth_mode: "oauth"
+  gemini_api_key: ""
+  google_gemini_base_url: ""
+  google_cloud_project: ""
+  google_cloud_location: ""
+  adc_credentials_file: "/config/application_default_credentials.json"
+  workers: 1
+  workspace: "/data/workspace"
+  agent: ""
+  sandbox: true
+  dangerously_skip_permissions: false
+  disable_telemetry: false
+  acp_stderr: "inherit"
+  extra_agy_args: []
+  extra_env: []
+schema:
+  auth_mode: "list(oauth|gemini_api_key|adc)"
+  gemini_api_key: "password?"
+  google_gemini_base_url: "url?"
+  google_cloud_project: "str?"
+  google_cloud_location: "str?"
+  adc_credentials_file: "str?"
+  workers: "int(1,8)"
+  workspace: "str"
+  agent: "str?"
+  sandbox: "bool"
+  dangerously_skip_permissions: "bool"
+  disable_telemetry: "bool"
+  acp_stderr: "list(inherit|pipe|devnull)"
+  extra_agy_args:
+    - "str"
+  extra_env:
+    - "str"

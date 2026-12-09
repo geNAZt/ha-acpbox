@@ -1,0 +1,14 @@
+#!/command/with-contenv bashio
+set -euo pipefail
+
+export HOME="/data/home"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=/data/run/dbus.sock"
+
+WRITABLE_FLAG=""
+if ttyd --help 2>&1 | grep -q -- '--writable'; then
+    WRITABLE_FLAG="-W"
+fi
+
+bashio::log.info "Starting ttyd Ingress console on port 7681..."
+# shellcheck disable=SC2086
+exec ttyd ${WRITABLE_FLAG} -p 7681 /usr/local/bin/acpbox-console

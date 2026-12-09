@@ -1,0 +1,9 @@
+#!/command/with-contenv bashio
+set -euo pipefail
+
+export HOME="/data/home"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=/data/run/dbus.sock"
+export ACPBOX_CONFIG_PATH="/data/acpbox-config.yaml"
+
+bashio::log.info "Starting ACPBox OpenAI-compatible gateway on 0.0.0.0:8080..."
+exec /opt/acpbox-venv/bin/acpbox

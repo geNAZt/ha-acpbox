@@ -1,0 +1,62 @@
+configuration:
+  auth_mode:
+    name: Authentication mode
+    description: >-
+      How Google Antigravity CLI authenticates: 'oauth' uses interactive sign-in via the Ingress Web UI (agy acp --login),
+      'gemini_api_key' uses a Gemini Developer API key, and 'adc' uses Google Cloud Application Default Credentials.
+  gemini_api_key:
+    name: Gemini API key
+    description: >-
+      Gemini Developer API key from Google AI Studio (used when auth_mode is set to gemini_api_key).
+  google_gemini_base_url:
+    name: Custom Gemini base URL
+    description: >-
+      Optional custom Gemini-compatible endpoint URL (sets GOOGLE_GEMINI_BASE_URL when using gemini_api_key).
+  google_cloud_project:
+    name: Google Cloud project
+    description: >-
+      Optional Google Cloud Project ID (used with adc authentication mode).
+  google_cloud_location:
+    name: Google Cloud location
+    description: >-
+      Optional Google Cloud region or location such as us-central1 or global (used with adc authentication mode).
+  adc_credentials_file:
+    name: ADC credentials file
+    description: >-
+      Path inside the container to your Application Default Credentials JSON file (the app's config folder is mounted at /config).
+  workers:
+    name: Gateway workers
+    description: >-
+      Number of Uvicorn worker processes. Each worker spawns one persistent 'agy acp' subprocess.
+  workspace:
+    name: Workspace directory
+    description: >-
+      Working directory passed as cwd to ACP session/new (default /data/workspace persists across restarts).
+  agent:
+    name: Agent name
+    description: >-
+      Optional Antigravity agent name passed via --agent to 'agy acp'.
+  sandbox:
+    name: Terminal sandbox
+    description: >-
+      Run 'agy acp' with --sandbox to enforce terminal restrictions.
+  dangerously_skip_permissions:
+    name: Skip permission prompts
+    description: >-
+      Pass --dangerously-skip-permissions to 'agy acp' so tool permission requests are auto-approved without prompting.
+  disable_telemetry:
+    name: Disable telemetry
+    description: >-
+      Pass --disable-telemetry to 'agy acp'.
+  acp_stderr:
+    name: ACP subprocess stderr handling
+    description: >-
+      How ACPBox handles stderr from the 'agy acp' subprocess (inherit, pipe, or devnull).
+  extra_agy_args:
+    name: Extra agy CLI arguments
+    description: >-
+      Additional flags appended to the 'agy acp' command line.
+  extra_env:
+    name: Extra environment variables
+    description: >-
+      Additional environment variables passed to the 'agy acp' subprocess in KEY=VALUE format.
