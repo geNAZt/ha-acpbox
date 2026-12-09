@@ -43,7 +43,7 @@ Configure your OpenAI-compatible integration in Home Assistant (such as **Extend
 - **Base URL:** `http://<app-hostname>:8080/v1`
   - You can find the exact **Hostname** on the app's **Info** tab in Home Assistant (typically `<repo_slug>-acpbox`, or use `http://<home-assistant-ip>:8080/v1`).
 - **API Key:** Enter any non-empty string (e.g. `acpbox`), because ACPBox does not enforce an API key by default while most Home Assistant OpenAI integrations require a non-empty key field.
-- **Model:** Pick one of the IDs returned by `GET /v1/models`.
+- **Model:** Pick one of the Google Antigravity model IDs returned by `GET /v1/models` (for example `gemini-4-neon-medium`, `gemini-4-carbon-medium`, `gemini-4-hydrogen-low`, etc.). The app switches the selected Antigravity model per request via ACP `session/set_model` / `session/set_config_option` (and still accepts ACP mode IDs such as `default` or `plan` as a fallback).
 
 ## Configuration Notes
 

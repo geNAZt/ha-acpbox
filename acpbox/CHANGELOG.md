@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.0
+
+- Expose Google Antigravity models (`models.availableModels` / `configOptions` from `agy acp`) on `GET /v1/models` instead of only ACP execution modes (`default`, `plan`, `auto-edit`, `build`).
+- Support per-request model switching on `POST /v1/chat/completions` and `POST /v1/responses` via ACP `session/set_model` / `session/set_config_option`, while preserving backwards-compatible `session/set_mode` fallback when an execution mode ID is passed.
+
 ## 0.1.2
 
 - Fix Home Assistant Supervisor schema validation (`expected a URL`) by omitting unset optional fields (such as `google_gemini_base_url`) from default `options` in `config.yaml` instead of defaulting them to empty strings.

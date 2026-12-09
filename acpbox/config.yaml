@@ -1,5 +1,5 @@
 name: "ACPBox (Google Antigravity)"
-version: "0.1.2"
+version: "0.2.0"
 slug: "acpbox"
 description: "OpenAI-compatible HTTP API gateway powered by ACPBox and Google Antigravity (agy acp)"
 url: "https://github.com/geNAZt/ha-acpbox"
