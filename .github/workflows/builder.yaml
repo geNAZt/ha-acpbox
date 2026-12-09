@@ -9,9 +9,19 @@ on:
       - main
 
 jobs:
-  builder:
-    name: Build acpbox
+  build:
+    name: Build acpbox (${{ matrix.arch }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            build_from: ghcr.io/home-assistant/amd64-base-debian:bookworm
+          - arch: aarch64
+            platform: linux/arm64
+            build_from: ghcr.io/home-assistant/aarch64-base-debian:bookworm
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -22,11 +32,13 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Build app with Home Assistant builder
-        uses: home-assistant/builder@master
+      - name: Build Docker image
+        uses: docker/build-push-action@v6
         with:
-          args: |
-            --test \
-            --amd64 \
-            --aarch64 \
-            --target acpbox
+          context: ./acpbox
+          platforms: ${{ matrix.platform }}
+          build-args: BUILD_FROM=${{ matrix.build_from }}
+          push: false
+          tags: ghcr.io/genazt/ha-acpbox-${{ matrix.arch }}:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
