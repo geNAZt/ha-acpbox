@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -u
 
-export HOME="/data/home"
-export DBUS_SESSION_BUS_ADDRESS="unix:path=/data/run/dbus.sock"
+DATA_DIR="${ACPBOX_DATA_DIR:-/data}"
+export HOME="${DATA_DIR}/home"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=${DATA_DIR}/run/dbus.sock"
 
 AUTH_MODE="oauth"
-if [ -f /data/options.json ]; then
-    AUTH_MODE="$(jq -r '.auth_mode // "oauth"' /data/options.json 2>/dev/null || echo "oauth")"
+if [ -f "${ACPBOX_OPTIONS_PATH:-${DATA_DIR}/options.json}" ]; then
+    AUTH_MODE="$(jq -r '.auth_mode // "oauth"' "${ACPBOX_OPTIONS_PATH:-${DATA_DIR}/options.json}" 2>/dev/null || echo "oauth")"
 fi
 
 AGY_VERSION="$(/usr/local/bin/agy --version 2>/dev/null || echo "unknown")"
@@ -15,7 +16,7 @@ HOST_NAME="$(hostname 2>/dev/null || echo "localhost")"
 print_banner() {
     clear || true
     echo "============================================================"
-    echo "  ACPBox (Google Antigravity) - Home Assistant Console"
+    echo "  ACPBox (Google Antigravity) - Console"
     echo "============================================================"
     echo "  Antigravity CLI : ${AGY_VERSION}"
     echo "  Auth Mode       : ${AUTH_MODE}"

@@ -2,7 +2,11 @@
 
 Home Assistant App (Add-on) repository that runs [ACPBox](https://github.com/EvilFreelancer/acpbox) configured with the [Google Antigravity CLI](https://antigravity.google) (`agy acp`), exposing an **OpenAI-compatible HTTP API** (`/v1/models`, `/v1/chat/completions`, `/v1/responses`) for Home Assistant.
 
-## Installation
+## Standalone (podman on Fedora)
+
+You can also run ACPBox **without Home Assistant** — see [`standalone/README.md`](standalone/README.md). It uses the same image stack with `podman build` + `podman-compose`, persistent `/data` volume, and the same `oauth` / `gemini_api_key` / `adc` modes.
+
+## Installation (Home Assistant App)
 
 1. In Home Assistant, open **Settings** → **Apps** (or **Add-ons**) → **App Store** (or **Add-on Store**).
 2. Click the three-dots menu (**⋮**) in the top right → **Repositories**.

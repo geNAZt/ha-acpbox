@@ -1,0 +1,31 @@
+# Standalone ACPBox (Google Antigravity) - podman on Fedora
+# Usage (from the repo root):
+#   podman build -f standalone/Dockerfile -t localhost/acpbox:latest .
+#   podman-compose -f standalone/compose.yaml up -d
+# or with the podman compose provider:
+#   podman compose -f standalone/compose.yaml up -d
+services:
+  acpbox:
+    build:
+      context: ..
+      dockerfile: standalone/Dockerfile
+    image: localhost/acpbox:latest
+    container_name: acpbox
+    restart: unless-stopped
+    ports:
+      - "8080:8080"   # OpenAI-compatible API
+      - "7681:7681"   # web console (OAuth login / status)
+    volumes:
+      - acpbox-data:/data
+    # Optional: pass extra environment variables here, e.g.
+    # - EXTRA_ENV=FOO=bar
+    environment:
+      ACPBOX_DATA_DIR: /data
+      ACPBOX_TTYD: auto
+      ACPBOX_TTYD_PORT: "7681"
+    # resource limits (optional)
+    # mem_limit: 2g
+    # cpus: 2
+
+volumes:
+  acpbox-data:

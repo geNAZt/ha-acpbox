@@ -1,0 +1,11 @@
+{
+  "auth_mode": "oauth",
+  "workers": 1,
+  "workspace": "/data/workspace",
+  "sandbox": true,
+  "dangerously_skip_permissions": false,
+  "disable_telemetry": false,
+  "acp_stderr": "inherit",
+  "extra_agy_args": [],
+  "extra_env": []
+}
