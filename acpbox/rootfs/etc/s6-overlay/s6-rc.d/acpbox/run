@@ -4,7 +4,6 @@ set -euo pipefail
 export HOME="/data/home"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=/data/run/dbus.sock"
 export ACPBOX_CONFIG_PATH="/data/acpbox-config.yaml"
-export PYTHONPATH="/usr/local/lib/ha-acpbox"
 
-bashio::log.info "Starting ACPBox OpenAI-compatible gateway on 0.0.0.0:8080..."
-exec /opt/acpbox-venv/bin/python3 -m acpbox_server
+bashio::log.info "Starting ACPBox Rust OpenAI-compatible gateway on 0.0.0.0:8080..."
+exec /usr/local/bin/acpbox-gateway

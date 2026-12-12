@@ -1,0 +1,1139 @@
+//! Session lifecycle manager bridging OpenAI HTTP turns with persistent/temporary
+//! ACP sessions and their session-bound MCP tool proxies.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, Result};
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::task::JoinHandle;
+
+use crate::acp::{AcpAgent, AcpSessionUpdate, SessionMeta};
+use crate::config::AcpConfig;
+use crate::error::{quota_error_for_text, ApiError};
+use crate::mcp::{McpToolDef, McpToolResult, PendingToolCall, MCP_SERVER_NAME};
+use crate::openai::{ToolCallFunction, ToolCallItem, Usage};
+use crate::prompt::{
+    build_delta_acp_blocks, build_initial_acp_blocks, fingerprint_assistant_reply,
+    fingerprint_messages, NormalizedMessage,
+};
+
+const PARALLEL_TOOL_COALESCE_WINDOW: Duration = Duration::from_millis(25);
+const PARALLEL_TOOL_COALESCE_MAX: Duration = Duration::from_millis(150);
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// One ACP subprocess worker with automatic crash recovery and metadata cache.
+pub struct Worker {
+    id: usize,
+    acp_config: AcpConfig,
+    agent: AsyncMutex<Arc<AcpAgent>>,
+    meta: AsyncMutex<Option<SessionMeta>>,
+    active_sessions: AtomicUsize,
+}
+
+impl Worker {
+    pub async fn start(id: usize, acp_config: AcpConfig) -> Result<Arc<Self>> {
+        let agent = AcpAgent::start(&acp_config).await?;
+        Ok(Arc::new(Self {
+            id,
+            acp_config,
+            agent: AsyncMutex::new(agent),
+            meta: AsyncMutex::new(None),
+            active_sessions: AtomicUsize::new(0),
+        }))
+    }
+
+    pub async fn ensure_agent(&self) -> Result<Arc<AcpAgent>> {
+        let mut guard = self.agent.lock().await;
+        if guard.is_dead().await {
+            tracing::warn!(
+                worker = self.id,
+                "ACP agent process exited; restarting worker"
+            );
+            let fresh = AcpAgent::start(&self.acp_config).await?;
+            *guard = Arc::clone(&fresh);
+            drop(guard);
+            *self.meta.lock().await = None;
+            return Ok(fresh);
+        }
+        Ok(Arc::clone(&guard))
+    }
+
+    pub async fn meta(&self) -> SessionMeta {
+        {
+            let cached = self.meta.lock().await;
+            if let Some(m) = cached.as_ref() {
+                return m.clone();
+            }
+        }
+        let Ok(agent) = self.ensure_agent().await else {
+            return SessionMeta::default();
+        };
+        match agent.session_new(Vec::new(), Duration::from_secs(30)).await {
+            Ok((sid, meta, _)) => {
+                agent.session_close(&sid).await;
+                let mut guard = self.meta.lock().await;
+                *guard = Some(meta.clone());
+                meta
+            }
+            Err(e) => {
+                tracing::warn!(worker = self.id, error = %e, "failed to fetch ACP session metadata");
+                SessionMeta::default()
+            }
+        }
+    }
+
+    pub async fn remember_meta(&self, meta: &SessionMeta) {
+        let mut guard = self.meta.lock().await;
+        if guard.is_none() {
+            *guard = Some(meta.clone());
+        }
+    }
+
+    pub async fn stop(&self) {
+        let guard = self.agent.lock().await;
+        guard.stop().await;
+    }
+}
+
+pub enum PromptEvent {
+    TextDelta(String),
+    Usage(Usage),
+    ToolCall(PendingToolCall),
+    Finished(Result<String, String>),
+}
+
+pub struct SessionTurnState {
+    pub current_model: String,
+    pub prompt_active: bool,
+    pub prompt_task: Option<JoinHandle<()>>,
+    pub event_rx: mpsc::UnboundedReceiver<PromptEvent>,
+    pub inflight_calls: HashMap<String, oneshot::Sender<McpToolResult>>,
+    pub committed_fingerprints: Vec<String>,
+    pub last_usage: Usage,
+}
+
+pub struct SessionState {
+    mcp_id: String,
+    session_key: Option<String>,
+    worker: Arc<Worker>,
+    agent: Arc<AcpAgent>,
+    acp_session_id: StdRwLock<String>,
+    acp_meta: StdRwLock<SessionMeta>,
+    tools: StdRwLock<Vec<McpToolDef>>,
+    mcp_notif_tx: broadcast::Sender<Value>,
+    event_tx: StdMutex<Option<mpsc::UnboundedSender<PromptEvent>>>,
+    last_active_ms: AtomicU64,
+    closed: AtomicBool,
+    pub turn: Arc<AsyncMutex<SessionTurnState>>,
+}
+
+impl SessionState {
+    pub fn mcp_id(&self) -> &str {
+        &self.mcp_id
+    }
+
+    pub fn acp_session_id(&self) -> String {
+        self.acp_session_id
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn touch(&self) {
+        self.last_active_ms.store(now_millis(), Ordering::Relaxed);
+    }
+
+    pub fn last_active_ms(&self) -> u64 {
+        self.last_active_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    pub fn mcp_tools(&self) -> Vec<McpToolDef> {
+        self.tools.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn set_mcp_tools(&self, new_tools: Vec<McpToolDef>) {
+        let changed = if let Ok(mut guard) = self.tools.write() {
+            if *guard != new_tools {
+                *guard = new_tools;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            let _ = self.mcp_notif_tx.send(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/tools/list_changed",
+                "params": {},
+            }));
+        }
+    }
+
+    pub fn subscribe_mcp_notifications(&self) -> broadcast::Receiver<Value> {
+        self.mcp_notif_tx.subscribe()
+    }
+
+    fn send_event(&self, ev: PromptEvent) -> Result<(), String> {
+        if self.is_closed() {
+            return Err("MCP session is closed".into());
+        }
+        let tx = self
+            .event_tx
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().cloned())
+            .ok_or_else(|| "no active prompt awaiting MCP tool calls".to_string())?;
+        tx.send(ev)
+            .map_err(|_| "active prompt receiver already closed".to_string())
+    }
+}
+
+/// Output of a single OpenAI turn step (either suspended on MCP tool calls or finished).
+#[derive(Debug, Clone)]
+pub enum StepResult {
+    ToolCalls {
+        text: String,
+        tool_calls: Vec<ToolCallItem>,
+        usage: Usage,
+    },
+    Finished {
+        text: String,
+        stop_reason: String,
+        usage: Usage,
+    },
+}
+
+/// Cancellation guard that aborts & removes a session if the HTTP client disconnects
+/// mid-step before receiving a complete `tool_calls` or `stop` response.
+pub struct ActiveStepGuard {
+    sessions: Arc<SessionManager>,
+    mcp_id: String,
+    armed: bool,
+}
+
+impl ActiveStepGuard {
+    fn new(sessions: Arc<SessionManager>, mcp_id: String) -> Self {
+        Self {
+            sessions,
+            mcp_id,
+            armed: true,
+        }
+    }
+
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ActiveStepGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let sessions = Arc::clone(&self.sessions);
+            let mcp_id = self.mcp_id.clone();
+            tokio::spawn(async move {
+                tracing::info!(
+                    mcp_session = %mcp_id,
+                    "HTTP client disconnected mid-turn; cancelling ACP prompt and closing temporary session"
+                );
+                sessions.close_and_remove_session(&mcp_id, true).await;
+            });
+        }
+    }
+}
+
+/// A locked session turn ready to yield events for either non-streaming or SSE responses.
+pub struct PreparedTurn {
+    pub sessions: Arc<SessionManager>,
+    pub session: Arc<SessionState>,
+    pub turn: OwnedMutexGuard<SessionTurnState>,
+    pub incoming_fingerprints: Vec<String>,
+    pub trailing_followup: Option<FollowupPrompt>,
+    pub step_timeout: Duration,
+    pub guard: ActiveStepGuard,
+}
+
+pub struct FollowupPrompt {
+    pub blocks: Vec<Value>,
+}
+
+pub struct TurnInput<'a> {
+    pub session_key: Option<String>,
+    pub model: &'a str,
+    pub messages: Vec<NormalizedMessage>,
+    pub mcp_tools: Vec<McpToolDef>,
+    pub tool_choice: Option<&'a Value>,
+    pub parallel_tool_calls: Option<bool>,
+}
+
+type ResponseHistoryEntry = (Option<String>, Vec<NormalizedMessage>);
+
+pub struct SessionManager {
+    workers: Arc<Vec<Arc<Worker>>>,
+    sessions: StdRwLock<HashMap<String, Arc<SessionState>>>,
+    call_to_session: StdRwLock<HashMap<String, String>>,
+    responses_history: StdRwLock<HashMap<String, ResponseHistoryEntry>>,
+    mcp_base_url: OnceLock<String>,
+    session_ttl: Duration,
+    turn_timeout: Duration,
+    max_sessions: usize,
+}
+
+impl SessionManager {
+    pub fn new(
+        workers: Arc<Vec<Arc<Worker>>>,
+        session_ttl: Duration,
+        turn_timeout: Duration,
+        max_sessions: usize,
+    ) -> Arc<Self> {
+        let mgr = Arc::new(Self {
+            workers,
+            sessions: StdRwLock::new(HashMap::new()),
+            call_to_session: StdRwLock::new(HashMap::new()),
+            responses_history: StdRwLock::new(HashMap::new()),
+            mcp_base_url: OnceLock::new(),
+            session_ttl,
+            turn_timeout,
+            max_sessions: max_sessions.max(1),
+        });
+        Self::spawn_reaper(&mgr);
+        mgr
+    }
+
+    pub fn set_mcp_base_url(&self, base_url: String) {
+        let _ = self.mcp_base_url.set(base_url);
+    }
+
+    pub fn mcp_base_url(&self) -> &str {
+        self.mcp_base_url
+            .get()
+            .map(String::as_str)
+            .unwrap_or("http://127.0.0.1:8080")
+    }
+
+    pub fn workers(&self) -> &[Arc<Worker>] {
+        &self.workers
+    }
+
+    pub fn session_ttl(&self) -> Duration {
+        self.session_ttl
+    }
+
+    pub fn get_session(&self, mcp_id: &str) -> Option<Arc<SessionState>> {
+        self.sessions
+            .read()
+            .ok()
+            .and_then(|map| map.get(mcp_id).cloned())
+            .filter(|s| !s.is_closed())
+    }
+
+    pub fn remember_response_history(
+        &self,
+        response_id: String,
+        mcp_session_id: Option<String>,
+        transcript: Vec<NormalizedMessage>,
+    ) {
+        if let Ok(mut map) = self.responses_history.write() {
+            if map.len() >= self.max_sessions * 2 {
+                if let Some(arbitrary_key) = map.keys().next().cloned() {
+                    map.remove(&arbitrary_key);
+                }
+            }
+            map.insert(response_id, (mcp_session_id, transcript));
+        }
+    }
+
+    pub fn lookup_response_history(
+        &self,
+        previous_response_id: &str,
+    ) -> Option<(Option<String>, Vec<NormalizedMessage>)> {
+        self.responses_history
+            .read()
+            .ok()
+            .and_then(|map| map.get(previous_response_id).cloned())
+    }
+
+    /// Called by `POST /mcp/{session_id}` when the ACP agent invokes `tools/call`.
+    pub fn enqueue_tool_call(
+        &self,
+        session: &Arc<SessionState>,
+        call: PendingToolCall,
+    ) -> Result<(), String> {
+        session.touch();
+        session.send_event(PromptEvent::ToolCall(call))
+    }
+
+    fn register_inflight_call(&self, call_id: &str, mcp_id: &str) {
+        if let Ok(mut map) = self.call_to_session.write() {
+            map.insert(call_id.to_string(), mcp_id.to_string());
+        }
+    }
+
+    fn unregister_inflight_call(&self, call_id: &str) {
+        if let Ok(mut map) = self.call_to_session.write() {
+            map.remove(call_id);
+        }
+    }
+
+    fn pick_worker(&self) -> Arc<Worker> {
+        self.workers
+            .iter()
+            .min_by_key(|w| w.active_sessions.load(Ordering::Relaxed))
+            .cloned()
+            .expect("at least one worker configured")
+    }
+
+    /// Acquire or create the appropriate `SessionState` for an incoming OpenAI request:
+    /// 1. Match active suspended `tool_call_id`s -> unblock suspended MCP `tools/call` futures.
+    /// 2. Or match an idle session whose committed conversation prefix + tools match -> send delta prompt.
+    /// 3. Or create a fresh ACP session + temporary `/mcp/{session_id}` endpoint -> send initial prompt.
+    pub async fn prepare_turn(
+        self: &Arc<Self>,
+        input: TurnInput<'_>,
+    ) -> Result<PreparedTurn, ApiError> {
+        let incoming_fingerprints = fingerprint_messages(&input.messages);
+
+        // 1. Check if any incoming Tool message resolves an in-flight suspended MCP tool call.
+        if let Some(prepared) = self
+            .try_resume_suspended_tool_turn(&input, &incoming_fingerprints)
+            .await?
+        {
+            return Ok(prepared);
+        }
+
+        // 2. Check if an idle existing session matches the committed prefix and MCP tool definitions.
+        if let Some(prepared) = self
+            .try_continue_idle_session(&input, &incoming_fingerprints)
+            .await?
+        {
+            return Ok(prepared);
+        }
+
+        // 3. If an explicit session_key was given and an older incompatible/aborted session had it, close it.
+        if let Some(ref key) = input.session_key {
+            self.evict_sessions_with_key(key).await;
+        }
+
+        // 4. Create a brand new session + temporary MCP endpoint.
+        self.start_fresh_session(input, incoming_fingerprints).await
+    }
+
+    async fn try_resume_suspended_tool_turn(
+        self: &Arc<Self>,
+        input: &TurnInput<'_>,
+        incoming_fingerprints: &[String],
+    ) -> Result<Option<PreparedTurn>, ApiError> {
+        // Scan messages for tool results whose `tool_call_id` belongs to an active session.
+        let mut target_mcp_id: Option<String> = None;
+        let mut last_matched_idx = 0usize;
+
+        {
+            let call_map = self
+                .call_to_session
+                .read()
+                .map_err(|_| ApiError::server_error("session call map poisoned"))?;
+            for (idx, msg) in input.messages.iter().enumerate() {
+                if let NormalizedMessage::Tool { tool_call_id, .. } = msg {
+                    if let Some(mcp_id) = call_map.get(tool_call_id) {
+                        target_mcp_id = Some(mcp_id.clone());
+                        last_matched_idx = idx;
+                    }
+                }
+            }
+        }
+
+        let Some(mcp_id) = target_mcp_id else {
+            return Ok(None);
+        };
+        let Some(session) = self.get_session(&mcp_id) else {
+            return Ok(None);
+        };
+        if session.agent.is_dead().await {
+            self.close_and_remove_session(&mcp_id, false).await;
+            return Ok(None);
+        }
+
+        let mut turn = Arc::clone(&session.turn).lock_owned().await;
+        if turn.inflight_calls.is_empty() {
+            return Ok(None);
+        }
+
+        session.touch();
+        session.set_mcp_tools(input.mcp_tools.clone());
+
+        // Deliver all matching tool outputs to their suspended oneshot channels.
+        for msg in &input.messages {
+            if let NormalizedMessage::Tool {
+                tool_call_id,
+                result,
+                ..
+            } = msg
+            {
+                if let Some(tx) = turn.inflight_calls.remove(tool_call_id) {
+                    self.unregister_inflight_call(tool_call_id);
+                    tracing::debug!(
+                        mcp_session = %mcp_id,
+                        call_id = %tool_call_id,
+                        "resuming suspended MCP tool call with client tool output"
+                    );
+                    let _ = tx.send(result.clone());
+                }
+            }
+        }
+
+        // Never leave orphaned parallel tool calls blocked if the client omitted one.
+        for (skipped_id, tx) in turn.inflight_calls.drain() {
+            self.unregister_inflight_call(&skipped_id);
+            tracing::warn!(
+                mcp_session = %mcp_id,
+                call_id = %skipped_id,
+                "client omitted result for parallel tool call; completing with cancellation notice"
+            );
+            let _ = tx.send(McpToolResult::text(
+                "Tool call was skipped or cancelled by the client.",
+                true,
+            ));
+        }
+
+        // If the client also appended new user message(s) after the tool outputs, queue them.
+        let trailing_slice = &input.messages[last_matched_idx + 1..];
+        let has_trailing_user = trailing_slice
+            .iter()
+            .any(|m| matches!(m, NormalizedMessage::User { .. }));
+        let trailing_followup = if has_trailing_user {
+            Some(FollowupPrompt {
+                blocks: build_delta_acp_blocks(
+                    trailing_slice,
+                    !input.mcp_tools.is_empty(),
+                    input.tool_choice,
+                    input.parallel_tool_calls,
+                ),
+            })
+        } else {
+            None
+        };
+
+        let guard = ActiveStepGuard::new(Arc::clone(self), mcp_id);
+        Ok(Some(PreparedTurn {
+            sessions: Arc::clone(self),
+            session,
+            turn,
+            incoming_fingerprints: incoming_fingerprints.to_vec(),
+            trailing_followup,
+            step_timeout: self.turn_timeout,
+            guard,
+        }))
+    }
+
+    async fn try_continue_idle_session(
+        self: &Arc<Self>,
+        input: &TurnInput<'_>,
+        incoming_fingerprints: &[String],
+    ) -> Result<Option<PreparedTurn>, ApiError> {
+        if self.session_ttl.is_zero() {
+            return Ok(None);
+        }
+
+        let mut candidates: Vec<Arc<SessionState>> = self
+            .sessions
+            .read()
+            .map(|map| map.values().filter(|s| !s.is_closed()).cloned().collect())
+            .unwrap_or_default();
+
+        // Prefer matching explicit session_key first, then most recently active.
+        candidates.sort_by(|a, b| {
+            let a_key_match = input.session_key.is_some() && a.session_key == input.session_key;
+            let b_key_match = input.session_key.is_some() && b.session_key == input.session_key;
+            b_key_match
+                .cmp(&a_key_match)
+                .then_with(|| b.last_active_ms().cmp(&a.last_active_ms()))
+        });
+
+        for candidate in candidates {
+            if let Some(ref req_key) = input.session_key {
+                if candidate.session_key.as_ref().is_some_and(|k| k != req_key) {
+                    continue;
+                }
+            } else if candidate.session_key.is_some() {
+                continue;
+            }
+
+            if candidate.mcp_tools() != input.mcp_tools {
+                continue;
+            }
+            if candidate.agent.is_dead().await {
+                continue;
+            }
+
+            let Ok(mut turn) = Arc::clone(&candidate.turn).try_lock_owned() else {
+                continue;
+            };
+            if turn.prompt_active || !turn.inflight_calls.is_empty() {
+                continue;
+            }
+
+            let committed_len = turn.committed_fingerprints.len();
+            if committed_len == 0 || incoming_fingerprints.len() <= committed_len {
+                continue;
+            }
+            if incoming_fingerprints[..committed_len] != turn.committed_fingerprints[..] {
+                continue;
+            }
+
+            // Prefix matches! Switch model if changed and send only the delta messages.
+            candidate.touch();
+            let acp_sid = candidate.acp_session_id();
+            if turn.current_model != input.model {
+                let meta = candidate
+                    .acp_meta
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                candidate
+                    .agent
+                    .select_model(&acp_sid, &meta, input.model, Duration::from_secs(15))
+                    .await;
+                turn.current_model = input.model.to_string();
+            }
+
+            let delta_blocks = build_delta_acp_blocks(
+                &input.messages[committed_len..],
+                !input.mcp_tools.is_empty(),
+                input.tool_choice,
+                input.parallel_tool_calls,
+            );
+            spawn_prompt_on_session(&candidate, &mut turn, delta_blocks);
+
+            let guard = ActiveStepGuard::new(Arc::clone(self), candidate.mcp_id().to_string());
+            return Ok(Some(PreparedTurn {
+                sessions: Arc::clone(self),
+                session: candidate,
+                turn,
+                incoming_fingerprints: incoming_fingerprints.to_vec(),
+                trailing_followup: None,
+                step_timeout: self.turn_timeout,
+                guard,
+            }));
+        }
+
+        Ok(None)
+    }
+
+    async fn start_fresh_session(
+        self: &Arc<Self>,
+        input: TurnInput<'_>,
+        incoming_fingerprints: Vec<String>,
+    ) -> Result<PreparedTurn, ApiError> {
+        self.enforce_capacity().await;
+
+        let worker = self.pick_worker();
+        let agent = worker
+            .ensure_agent()
+            .await
+            .map_err(|e| ApiError::server_error(format!("failed to start ACP worker: {e}")))?;
+
+        let mcp_id = uuid::Uuid::new_v4().simple().to_string();
+        let with_mcp_tools = !input.mcp_tools.is_empty();
+        let (mcp_notif_tx, _) = broadcast::channel(32);
+        let (dummy_tx, dummy_rx) = mpsc::unbounded_channel();
+        drop(dummy_tx);
+
+        let session = Arc::new(SessionState {
+            mcp_id: mcp_id.clone(),
+            session_key: input.session_key,
+            worker: Arc::clone(&worker),
+            agent: Arc::clone(&agent),
+            acp_session_id: StdRwLock::new(String::new()),
+            acp_meta: StdRwLock::new(SessionMeta::default()),
+            tools: StdRwLock::new(input.mcp_tools),
+            mcp_notif_tx,
+            event_tx: StdMutex::new(None),
+            last_active_ms: AtomicU64::new(now_millis()),
+            closed: AtomicBool::new(false),
+            turn: Arc::new(AsyncMutex::new(SessionTurnState {
+                current_model: input.model.to_string(),
+                prompt_active: false,
+                prompt_task: None,
+                event_rx: dummy_rx,
+                inflight_calls: HashMap::new(),
+                committed_fingerprints: Vec::new(),
+                last_usage: Usage::default(),
+            })),
+        });
+
+        worker.active_sessions.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut map) = self.sessions.write() {
+            map.insert(mcp_id.clone(), Arc::clone(&session));
+        }
+
+        let mut turn = Arc::clone(&session.turn).lock_owned().await;
+
+        let mcp_servers = if with_mcp_tools {
+            let mcp_url = format!("{}/mcp/{mcp_id}", self.mcp_base_url());
+            let entry = agent
+                .build_mcp_server_entry(MCP_SERVER_NAME, &mcp_url)
+                .map_err(|e| ApiError::server_error(e.to_string()))?;
+            vec![entry]
+        } else {
+            Vec::new()
+        };
+
+        let (acp_sid, meta, _) = match agent.session_new(mcp_servers, self.turn_timeout).await {
+            Ok(res) => res,
+            Err(e) => {
+                drop(turn);
+                self.close_and_remove_session(&mcp_id, false).await;
+                return Err(classify_agent_error(&e.to_string()));
+            }
+        };
+
+        worker.remember_meta(&meta).await;
+        if let Ok(mut w) = session.acp_session_id.write() {
+            *w = acp_sid.clone();
+        }
+        if let Ok(mut w) = session.acp_meta.write() {
+            *w = meta.clone();
+        }
+
+        agent
+            .select_model(&acp_sid, &meta, input.model, Duration::from_secs(15))
+            .await;
+
+        let initial_blocks = build_initial_acp_blocks(
+            &input.messages,
+            with_mcp_tools,
+            input.tool_choice,
+            input.parallel_tool_calls,
+        );
+        spawn_prompt_on_session(&session, &mut turn, initial_blocks);
+
+        let guard = ActiveStepGuard::new(Arc::clone(self), mcp_id);
+        Ok(PreparedTurn {
+            sessions: Arc::clone(self),
+            session,
+            turn,
+            incoming_fingerprints,
+            trailing_followup: None,
+            step_timeout: self.turn_timeout,
+            guard,
+        })
+    }
+
+    async fn evict_sessions_with_key(&self, key: &str) {
+        let matching_ids: Vec<String> = self
+            .sessions
+            .read()
+            .map(|map| {
+                map.values()
+                    .filter(|s| s.session_key.as_deref() == Some(key))
+                    .map(|s| s.mcp_id().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for id in matching_ids {
+            self.close_and_remove_session(&id, true).await;
+        }
+    }
+
+    async fn enforce_capacity(&self) {
+        let victim_id = {
+            let Ok(map) = self.sessions.read() else {
+                return;
+            };
+            if map.len() < self.max_sessions {
+                None
+            } else {
+                // Prefer evicting an unlocked idle session first; fall back to the stalest session.
+                map.values()
+                    .min_by_key(|s| {
+                        let is_busy = s
+                            .turn
+                            .try_lock()
+                            .map(|t| t.prompt_active || !t.inflight_calls.is_empty())
+                            .unwrap_or(true);
+                        (is_busy, s.last_active_ms())
+                    })
+                    .map(|s| s.mcp_id().to_string())
+            }
+        };
+        if let Some(id) = victim_id {
+            self.close_and_remove_session(&id, true).await;
+        }
+    }
+
+    pub async fn close_and_remove_session(&self, mcp_id: &str, cancel_prompt: bool) {
+        let removed = self
+            .sessions
+            .write()
+            .ok()
+            .and_then(|mut map| map.remove(mcp_id));
+        let Some(session) = removed else {
+            return;
+        };
+        if session.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+
+        session
+            .worker
+            .active_sessions
+            .fetch_sub(1, Ordering::Relaxed);
+
+        if let Ok(mut tx_guard) = session.event_tx.lock() {
+            *tx_guard = None;
+        }
+
+        // Remove any call_id mappings pointing to this session.
+        if let Ok(mut call_map) = self.call_to_session.write() {
+            call_map.retain(|_, sid| sid != mcp_id);
+        }
+
+        if let Ok(mut turn) = session.turn.try_lock() {
+            turn.inflight_calls.clear();
+            turn.prompt_active = false;
+            if let Some(handle) = turn.prompt_task.take() {
+                handle.abort();
+            }
+        }
+
+        let acp_sid = session.acp_session_id();
+        if !acp_sid.is_empty() {
+            if cancel_prompt {
+                let _ = session.agent.session_cancel(&acp_sid).await;
+            }
+            session.agent.session_close(&acp_sid).await;
+        }
+    }
+
+    pub async fn shutdown_all(&self) {
+        let ids: Vec<String> = self
+            .sessions
+            .read()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        for id in ids {
+            self.close_and_remove_session(&id, true).await;
+        }
+        for w in self.workers.iter() {
+            w.stop().await;
+        }
+    }
+
+    fn spawn_reaper(mgr: &Arc<Self>) {
+        let weak = Arc::downgrade(mgr);
+        let check_interval = Duration::from_secs(15);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(check_interval);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                let Some(mgr) = weak.upgrade() else {
+                    break;
+                };
+                let ttl_ms = if mgr.session_ttl.is_zero() {
+                    // Even with idle TTL = 0, abandon suspended tool sessions after 2x turn_timeout.
+                    (mgr.turn_timeout.as_millis() as u64)
+                        .saturating_mul(2)
+                        .max(60_000)
+                } else {
+                    mgr.session_ttl.as_millis() as u64
+                };
+                let cutoff = now_millis().saturating_sub(ttl_ms);
+                let expired: Vec<String> = mgr
+                    .sessions
+                    .read()
+                    .map(|map| {
+                        map.values()
+                            .filter(|s| s.last_active_ms() < cutoff)
+                            .map(|s| s.mcp_id().to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for id in expired {
+                    tracing::debug!(mcp_session = %id, "reaping expired session");
+                    mgr.close_and_remove_session(&id, true).await;
+                }
+            }
+        });
+    }
+}
+
+fn spawn_prompt_on_session(
+    session: &Arc<SessionState>,
+    turn: &mut SessionTurnState,
+    prompt_blocks: Vec<Value>,
+) {
+    if let Some(prev) = turn.prompt_task.take() {
+        prev.abort();
+    }
+    let (event_tx, event_rx) = mpsc::unbounded_channel::<PromptEvent>();
+    if let Ok(mut guard) = session.event_tx.lock() {
+        *guard = Some(event_tx.clone());
+    }
+    turn.event_rx = event_rx;
+    turn.prompt_active = true;
+
+    let agent = Arc::clone(&session.agent);
+    let acp_sid = session.acp_session_id();
+    let mut acp_rx = agent.subscribe_session(&acp_sid);
+
+    let handle = tokio::spawn(async move {
+        let prompt_fut = agent.prompt_unbounded(&acp_sid, prompt_blocks);
+        tokio::pin!(prompt_fut);
+
+        loop {
+            tokio::select! {
+                biased;
+
+                maybe_upd = acp_rx.recv() => {
+                    match maybe_upd {
+                        Some(AcpSessionUpdate::AgentMessageChunk(chunk)) => {
+                            if !chunk.is_empty() {
+                                let _ = event_tx.send(PromptEvent::TextDelta(chunk));
+                            }
+                        }
+                        Some(AcpSessionUpdate::UsageUpdate { used, .. }) => {
+                            let _ = event_tx.send(PromptEvent::Usage(Usage {
+                                prompt_tokens: 0,
+                                completion_tokens: 0,
+                                total_tokens: used,
+                            }));
+                        }
+                        Some(AcpSessionUpdate::Other(_)) => {}
+                        None => {
+                            let res = (&mut prompt_fut).await;
+                            emit_prompt_finished(&agent, &acp_sid, &event_tx, res);
+                            break;
+                        }
+                    }
+                }
+
+                res = &mut prompt_fut => {
+                    agent.unsubscribe_session(&acp_sid);
+                    while let Ok(upd) = acp_rx.try_recv() {
+                        match upd {
+                            AcpSessionUpdate::AgentMessageChunk(chunk) if !chunk.is_empty() => {
+                                let _ = event_tx.send(PromptEvent::TextDelta(chunk));
+                            }
+                            AcpSessionUpdate::UsageUpdate { used, .. } => {
+                                let _ = event_tx.send(PromptEvent::Usage(Usage {
+                                    prompt_tokens: 0,
+                                    completion_tokens: 0,
+                                    total_tokens: used,
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
+                    emit_prompt_finished(&agent, &acp_sid, &event_tx, res);
+                    break;
+                }
+            }
+        }
+    });
+
+    turn.prompt_task = Some(handle);
+}
+
+fn emit_prompt_finished(
+    agent: &AcpAgent,
+    acp_sid: &str,
+    event_tx: &mpsc::UnboundedSender<PromptEvent>,
+    res: Result<Value>,
+) {
+    agent.unsubscribe_session(acp_sid);
+    match res {
+        Ok(val) => {
+            let stop_reason = val
+                .get("stopReason")
+                .and_then(Value::as_str)
+                .unwrap_or("end_turn")
+                .to_string();
+            let _ = event_tx.send(PromptEvent::Finished(Ok(stop_reason)));
+        }
+        Err(e) => {
+            let _ = event_tx.send(PromptEvent::Finished(Err(e.to_string())));
+        }
+    }
+}
+
+pub fn classify_agent_error(msg: &str) -> ApiError {
+    if let Some(rate_err) = quota_error_for_text(msg) {
+        return rate_err;
+    }
+    if msg.to_lowercase().contains("timeout") {
+        return ApiError::gateway_timeout(msg.to_string());
+    }
+    ApiError::server_error(msg.to_string())
+}
+
+// ---------- Step Execution (Non-Streaming & Streaming Helpers) ----------
+
+impl PreparedTurn {
+    /// Collect a complete step (`StepResult::ToolCalls` or `StepResult::Finished`) for non-streaming endpoints.
+    pub async fn collect_step(mut self) -> Result<StepResult, ApiError> {
+        let mut text = String::new();
+        let deadline = Instant::now() + self.step_timeout;
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ApiError::gateway_timeout(
+                    "timed out waiting for ACP agent turn step",
+                ));
+            }
+
+            let ev = tokio::time::timeout(remaining, self.turn.event_rx.recv())
+                .await
+                .map_err(|_| {
+                    ApiError::gateway_timeout("timed out waiting for ACP agent turn step")
+                })?;
+
+            let Some(ev) = ev else {
+                return Err(ApiError::server_error(
+                    "ACP prompt channel closed unexpectedly",
+                ));
+            };
+
+            match ev {
+                PromptEvent::TextDelta(chunk) => {
+                    text.push_str(&chunk);
+                }
+                PromptEvent::Usage(u) => {
+                    self.turn.last_usage = u;
+                }
+                PromptEvent::ToolCall(first_call) => {
+                    let tool_calls = self.coalesce_tool_calls(first_call, &mut text).await;
+                    let usage = self.turn.last_usage;
+                    self.guard.disarm();
+                    return Ok(StepResult::ToolCalls {
+                        text,
+                        tool_calls,
+                        usage,
+                    });
+                }
+                PromptEvent::Finished(Ok(stop_reason)) => {
+                    if let Some(followup) = self.trailing_followup.take() {
+                        spawn_prompt_on_session(&self.session, &mut self.turn, followup.blocks);
+                        text.clear();
+                        continue;
+                    }
+                    if let Some(quota_err) = quota_error_for_text(&text) {
+                        self.finish_prompt_cleanup(None).await;
+                        return Err(quota_err);
+                    }
+                    let usage = self.turn.last_usage;
+                    self.finish_prompt_cleanup(Some(&text)).await;
+                    return Ok(StepResult::Finished {
+                        text,
+                        stop_reason,
+                        usage,
+                    });
+                }
+                PromptEvent::Finished(Err(err_msg)) => {
+                    self.finish_prompt_cleanup(None).await;
+                    return Err(classify_agent_error(&err_msg));
+                }
+            }
+        }
+    }
+
+    /// Record a `PendingToolCall` and briefly coalesce any sibling parallel tool calls
+    /// emitted by the ACP agent in the same generation step.
+    pub async fn coalesce_tool_calls(
+        &mut self,
+        first_call: PendingToolCall,
+        text_acc: &mut String,
+    ) -> Vec<ToolCallItem> {
+        let mut items = Vec::new();
+        self.register_pending_call(first_call, &mut items);
+
+        let max_deadline = Instant::now() + PARALLEL_TOOL_COALESCE_MAX;
+        loop {
+            let now = Instant::now();
+            if now >= max_deadline {
+                break;
+            }
+            let wait = PARALLEL_TOOL_COALESCE_WINDOW.min(max_deadline - now);
+            match tokio::time::timeout(wait, self.turn.event_rx.recv()).await {
+                Ok(Some(PromptEvent::ToolCall(next_call))) => {
+                    self.register_pending_call(next_call, &mut items);
+                }
+                Ok(Some(PromptEvent::TextDelta(chunk))) => {
+                    text_acc.push_str(&chunk);
+                }
+                Ok(Some(PromptEvent::Usage(u))) => {
+                    self.turn.last_usage = u;
+                }
+                Ok(Some(PromptEvent::Finished(_))) | Ok(None) => {
+                    self.turn.prompt_active = false;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        items
+    }
+
+    pub fn register_pending_call(&mut self, call: PendingToolCall, out: &mut Vec<ToolCallItem>) {
+        self.sessions
+            .register_inflight_call(&call.id, self.session.mcp_id());
+        self.turn
+            .inflight_calls
+            .insert(call.id.clone(), call.responder);
+        out.push(ToolCallItem {
+            id: call.id,
+            kind: "function".into(),
+            function: ToolCallFunction {
+                name: call.name,
+                arguments: call.arguments,
+            },
+        });
+    }
+
+    pub async fn finish_prompt_cleanup(&mut self, final_assistant_text: Option<&str>) {
+        self.turn.prompt_active = false;
+        self.turn.prompt_task = None;
+        self.guard.disarm();
+        self.session.touch();
+
+        if self.sessions.session_ttl().is_zero() || final_assistant_text.is_none() {
+            let sessions = Arc::clone(&self.sessions);
+            let mcp_id = self.session.mcp_id().to_string();
+            tokio::spawn(async move {
+                sessions.close_and_remove_session(&mcp_id, false).await;
+            });
+        } else if let Some(reply_text) = final_assistant_text {
+            let mut committed = self.incoming_fingerprints.clone();
+            committed.push(fingerprint_assistant_reply(reply_text, &[]));
+            self.turn.committed_fingerprints = committed;
+        }
+    }
+
+    pub fn spawn_followup(&mut self, followup: FollowupPrompt) {
+        spawn_prompt_on_session(&self.session, &mut self.turn, followup.blocks);
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(err: anyhow::Error) -> Self {
+        let _ = anyhow!("converted error");
+        classify_agent_error(&err.to_string())
+    }
+}

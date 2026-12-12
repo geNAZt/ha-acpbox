@@ -1,4 +1,4 @@
-#!/opt/acpbox-venv/bin/python3
+#!/usr/bin/env python3
 """Generate ACPBox configuration and Antigravity CLI settings from Home Assistant options."""
 
 import json

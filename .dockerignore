@@ -1,0 +1,5 @@
+.git
+**/target
+**/workspace
+standalone/data
+__pycache__

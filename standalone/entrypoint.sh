@@ -8,7 +8,6 @@ export HOME="${HOME:-${DATA_DIR}/home}"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=${DATA_DIR}/run/dbus.sock"
 export ACPBOX_HA_DATA_DIR="${DATA_DIR}"
 export ACPBOX_HA_OPTIONS_PATH="${OPTIONS_PATH}"
-export PYTHONPATH="/usr/local/lib/ha-acpbox:${PYTHONPATH:-}"
 export ACPBOX_CONFIG_PATH="${ACPBOX_CONFIG_PATH:-${DATA_DIR}/acpbox-config.yaml}"
 
 # Default options file (OAuth mode, as requested) ---------------------------
@@ -31,7 +30,7 @@ JSON
 fi
 
 # ---- Generate ACPBox config ------------------------------------------------
-/opt/acpbox-venv/bin/python3 /usr/local/bin/generate-acpbox-config.py
+python3 /usr/local/bin/generate-acpbox-config.py
 
 # ---- D-Bus session daemon (for headless GNOME Keyring) --------------------
 mkdir -p "${DATA_DIR}/run"
@@ -78,5 +77,5 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# ---- Run ACPBox (foreground) ----------------------------------------------
-exec /opt/acpbox-venv/bin/python3 -m acpbox_server
+# ---- Run ACPBox Gateway (foreground) --------------------------------------
+exec /usr/local/bin/acpbox-gateway

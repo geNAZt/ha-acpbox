@@ -2,7 +2,7 @@
 set -euo pipefail
 
 bashio::log.info "Generating ACPBox configuration from app options..."
-/opt/acpbox-venv/bin/python3 /usr/local/bin/generate-acpbox-config.py
+python3 /usr/local/bin/generate-acpbox-config.py
 
 AUTH_MODE="$(bashio::config 'auth_mode')"
 WORKERS="$(bashio::config 'workers')"

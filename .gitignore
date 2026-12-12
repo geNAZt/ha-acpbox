@@ -5,3 +5,5 @@ __pycache__/
 .env
 .venv/
 standalone/data/
+acpbox/gateway/target/
+acpbox/gateway/workspace/

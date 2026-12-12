@@ -1,13 +1,19 @@
 ARG BUILD_FROM=ghcr.io/home-assistant/amd64-base-debian:bookworm
+
+FROM rust:1-bookworm AS gateway-builder
+WORKDIR /build
+COPY gateway/Cargo.toml gateway/Cargo.lock ./
+COPY gateway/src ./src
+RUN cargo build --release --locked --bin acpbox-gateway
+
 FROM $BUILD_FROM
 
 ENV DEBIAN_FRONTEND=noninteractive \
-    PIP_DISABLE_PIP_VERSION_CHECK=1 \
     HOME="/data/home" \
     TTYD_VERSION="1.7.7"
 
-# Install system dependencies: Python, D-Bus + GNOME Keyring for headless OAuth,
-# and CLI utilities.
+# Install system dependencies: D-Bus + GNOME Keyring for headless OAuth,
+# Python + PyYAML for config generation, and CLI utilities.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       bash \
@@ -20,8 +26,7 @@ RUN apt-get update \
       libsecret-1-0 \
       netcat-openbsd \
       python3 \
-      python3-pip \
-      python3-venv \
+      python3-yaml \
  && rm -rf /var/lib/apt/lists/*
 
 # Install ttyd static binary for Home Assistant Ingress console
@@ -38,22 +43,21 @@ RUN arch="$(uname -m)" \
  && rm -rf "${tmpdir}" \
  && /usr/local/bin/ttyd --version
 
-# Install ACPBox in an isolated virtual environment (pin agent-client-protocol<1.0 for acpbox 0.2.x compatibility)
-RUN python3 -m venv /opt/acpbox-venv \
- && /opt/acpbox-venv/bin/pip install --no-cache-dir acpbox "agent-client-protocol<1.0" pyyaml \
- && /opt/acpbox-venv/bin/python3 -c "import acpbox.main"
-
 # Install Google Antigravity CLI (agy) into /usr/local/bin
 RUN curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- -d /usr/local/bin \
  && chmod +x /usr/local/bin/agy \
  && /usr/local/bin/agy --version \
  && rm -rf /root/.cache
 
+# Install compiled Rust ACPBox gateway binary
+COPY --from=gateway-builder /build/target/release/acpbox-gateway /usr/local/bin/acpbox-gateway
+
 # Copy root filesystem overlay (s6-overlay services & runtime scripts)
 COPY rootfs /
 
 # Ensure all scripts and s6 service executables have executable permissions
 RUN chmod a+x \
+      /usr/local/bin/acpbox-gateway \
       /usr/local/bin/generate-acpbox-config.py \
       /usr/local/bin/acpbox-console \
       /etc/s6-overlay/scripts/init-acpbox.sh \
