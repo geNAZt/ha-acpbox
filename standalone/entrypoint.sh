@@ -17,13 +17,15 @@ if [ ! -f "${OPTIONS_PATH}" ]; then
 {
   "auth_mode": "oauth",
   "workers": 1,
+  "max_workers": 8,
   "workspace": "/data/workspace",
   "sandbox": true,
   "dangerously_skip_permissions": false,
   "disable_telemetry": false,
   "acp_stderr": "inherit",
   "extra_agy_args": [],
-  "extra_env": []
+  "extra_env": [],
+  "mcp_timeout_secs": 1800
 }
 JSON
     echo "[standalone] Wrote default ${OPTIONS_PATH} (auth_mode=oauth)"

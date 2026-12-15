@@ -24,6 +24,7 @@ options:
   auth_mode: "oauth"
   adc_credentials_file: "/config/application_default_credentials.json"
   workers: 1
+  max_workers: 8
   workspace: "/data/workspace"
   sandbox: true
   dangerously_skip_permissions: false
@@ -31,6 +32,7 @@ options:
   acp_stderr: "inherit"
   extra_agy_args: []
   extra_env: []
+  mcp_timeout_secs: 1800
 schema:
   auth_mode: "list(oauth|gemini_api_key|adc)"
   gemini_api_key: "password?"
@@ -39,6 +41,7 @@ schema:
   google_cloud_location: "str?"
   adc_credentials_file: "str?"
   workers: "int(1,8)"
+  max_workers: "int(1,16)"
   workspace: "str"
   agent: "str?"
   sandbox: "bool"
@@ -49,3 +52,4 @@ schema:
     - "str"
   extra_env:
     - "str"
+  mcp_timeout_secs: int(-1,86400)

@@ -20,7 +20,9 @@ use tokio::sync::mpsc;
 
 use crate::config::Config;
 use crate::error::{quota_error_for_text, ApiError};
-use crate::mcp::{mcp_delete_handler, mcp_get_handler, mcp_post_handler, openai_tools_to_mcp};
+use crate::mcp::{
+    mcp_worker_delete_handler, mcp_worker_get_handler, mcp_worker_post_handler, openai_tools_to_mcp,
+};
 use crate::openai::{
     new_chat_completion, new_chat_id, new_response_id, new_response_with_id, now_unix,
     ChatCompletionRequest, ModelItem, ModelsResponse, ResponseRequest, ToolCallFunction,
@@ -28,7 +30,7 @@ use crate::openai::{
 };
 use crate::prompt::{normalize_chat_messages, normalize_responses_input, NormalizedMessage};
 use crate::session::{
-    classify_agent_error, PreparedTurn, PromptEvent, SessionManager, StepResult, TurnInput, Worker,
+    classify_agent_error, PreparedTurn, PromptEvent, SessionManager, StepResult, TurnInput,
 };
 
 #[derive(Clone)]
@@ -55,10 +57,10 @@ pub fn build_router(sessions: Arc<SessionManager>) -> Router {
         .route("/v1/responses", post(responses_handler))
         .route("/responses", post(responses_handler))
         .route(
-            "/mcp/{session_id}",
-            post(mcp_post_handler)
-                .get(mcp_get_handler)
-                .delete(mcp_delete_handler),
+            "/mcp/worker/{worker_id}",
+            post(mcp_worker_post_handler)
+                .get(mcp_worker_get_handler)
+                .delete(mcp_worker_delete_handler),
         )
         .with_state(state)
 }
@@ -79,25 +81,18 @@ pub fn loopback_mcp_base_url(bound_addr: SocketAddr) -> String {
 }
 
 pub async fn start_workers_and_sessions(config: &Config) -> Result<Arc<SessionManager>> {
-    let mut workers = Vec::with_capacity(config.gateway.workers);
-    for i in 0..config.gateway.workers {
-        let worker = Worker::start(i, config.acp.clone())
-            .await
-            .map_err(|e| anyhow::anyhow!("worker {i} failed to start: {e}"))?;
-        tracing::info!(worker = i, "ACP agent worker started");
-        workers.push(worker);
-    }
-
-    Ok(SessionManager::new(
-        Arc::new(workers),
-        Duration::from_secs(config.gateway.session_ttl_secs),
-        Duration::from_secs(config.gateway.turn_timeout_secs),
-        config.gateway.max_sessions,
-    ))
+    let sessions = SessionManager::new_unstarted(config);
+    sessions.start_workers().await?;
+    Ok(sessions)
 }
 
 pub async fn run(config: Config) -> Result<()> {
-    tracing::info!(workers = config.gateway.workers, "starting acpbox gateway");
+    tracing::info!(
+        workers = config.gateway.workers,
+        max_workers = config.gateway.max_workers,
+        mcp_timeout_secs = config.gateway.mcp_timeout_secs,
+        "starting acpbox gateway"
+    );
 
     let listener = TcpListener::bind((config.gateway.host.as_str(), config.gateway.port))
         .await
@@ -110,10 +105,20 @@ pub async fn run(config: Config) -> Result<()> {
         })?;
     let local_addr = listener.local_addr()?;
 
-    let sessions = start_workers_and_sessions(&config).await?;
+    let sessions = SessionManager::new_unstarted(&config);
     sessions.set_mcp_base_url(loopback_mcp_base_url(local_addr));
 
     let app = build_router(Arc::clone(&sessions));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let shutdown_sessions = Arc::clone(&sessions);
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+                shutdown_sessions.shutdown_all().await;
+            })
+            .await
+    });
 
     tracing::info!(
         listen = %local_addr,
@@ -121,9 +126,20 @@ pub async fn run(config: Config) -> Result<()> {
         "acpbox gateway listening"
     );
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    if let Err(err) = sessions.start_workers().await {
+        let _ = shutdown_tx.send(());
+        let _ = server_task.await;
+        sessions.shutdown_all().await;
+        return Err(err);
+    }
+
+    shutdown_signal().await;
+    let _ = shutdown_tx.send(());
+    match server_task.await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(e.into()),
+        Err(e) => return Err(anyhow::anyhow!("gateway HTTP server task panicked: {e}")),
+    }
 
     sessions.shutdown_all().await;
     Ok(())

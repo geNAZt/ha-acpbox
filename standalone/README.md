@@ -51,7 +51,9 @@ to `/data/options.json` and edit) — supported keys mirror the Home Assistant a
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `auth_mode` | `"oauth"` | `oauth` \| `gemini_api_key` \| `adc` |
-| `workers` | `1` | Uvicorn workers (one persistent `agy acp` subprocess each) |
+| `workers` | `1` | Minimum warm `agy acp` workers started on boot |
+| `max_workers` | `8` | Maximum isolated `agy acp` workers spawned on demand for concurrent sessions |
+| `mcp_timeout_secs` | `1800` | MCP tool timeout in seconds (`timeoutSeconds` in per-worker `mcp_config.json`; `-1` disables timeout) |
 | `workspace` | `/data/workspace` | Working directory for the agent |
 | `sandbox` | `true` | Pass `--sandbox` to `agy acp` |
 | `dangerously_skip_permissions` | `false` | Pass `--dangerously-skip-permissions` |

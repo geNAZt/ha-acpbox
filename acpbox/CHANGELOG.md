@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Switch the MCP client tool proxy from per-session dynamic `mcpServers` entries to per-worker static `mcp_config.json` configs (`/mcp/worker/{worker_id}`) with a configurable `mcp_timeout_secs` option (default `1800`s / 30 minutes; `-1` disables Antigravity's MCP timeout).
+- Replace the fixed worker pool with a dynamic worker pool (`workers` warm workers on boot, scaling up on demand to `max_workers`, default `8`) with isolated per-worker `HOME` directories, automatic auth/keyring copying from the real home (so you only authenticate once), and idle worker reaping.
+- Enforce per-session tool-name allowlist validation on MCP `tools/call` and emit `notifications/tools/list_changed` when switching or releasing active sessions.
+- Remove the legacy per-session `/mcp/{session_id}` endpoints and the `--mcp-stdio-proxy` stdio bridge; only the static `/mcp/worker/{worker_id}` endpoint remains.
+- Bind and start the gateway HTTP server before spawning `agy acp` workers so static MCP endpoints are reachable during agent startup.
+
 ## 0.2.0
 
 - Expose Google Antigravity models (`models.availableModels` / `configOptions` from `agy acp`) on `GET /v1/models` instead of only ACP execution modes (`default`, `plan`, `auto-edit`, `build`).

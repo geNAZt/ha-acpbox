@@ -51,12 +51,16 @@ pub struct GatewayConfig {
     pub port: u16,
     #[serde(default = "default_workers")]
     pub workers: usize,
+    #[serde(default = "default_max_workers")]
+    pub max_workers: usize,
     #[serde(default = "default_threads")]
     pub threads: usize,
     #[serde(default = "default_session_ttl_secs")]
     pub session_ttl_secs: u64,
     #[serde(default = "default_turn_timeout_secs")]
     pub turn_timeout_secs: u64,
+    #[serde(default = "default_mcp_timeout_secs")]
+    pub mcp_timeout_secs: i64,
     #[serde(default = "default_max_sessions")]
     pub max_sessions: usize,
 }
@@ -70,6 +74,9 @@ fn default_port() -> u16 {
 fn default_workers() -> usize {
     1
 }
+fn default_max_workers() -> usize {
+    8
+}
 fn default_threads() -> usize {
     1
 }
@@ -78,6 +85,9 @@ fn default_session_ttl_secs() -> u64 {
 }
 fn default_turn_timeout_secs() -> u64 {
     300
+}
+fn default_mcp_timeout_secs() -> i64 {
+    1800
 }
 fn default_max_sessions() -> usize {
     256
@@ -89,9 +99,11 @@ impl Default for GatewayConfig {
             host: default_host(),
             port: default_port(),
             workers: default_workers(),
+            max_workers: default_max_workers(),
             threads: default_threads(),
             session_ttl_secs: default_session_ttl_secs(),
             turn_timeout_secs: default_turn_timeout_secs(),
+            mcp_timeout_secs: default_mcp_timeout_secs(),
             max_sessions: default_max_sessions(),
         }
     }
@@ -198,6 +210,9 @@ impl Config {
                 .parse()
                 .context("ACPBOX_GATEWAY_WORKERS must be an integer")?;
         }
+        if let Some(v) = env_first(&["ACPBOX_MAX_WORKERS", "MAX_WORKERS"]) {
+            gw.max_workers = v.parse().context("ACPBOX_MAX_WORKERS must be an integer")?;
+        }
         if let Some(v) = env_first(&["ACPBOX_GATEWAY_THREADS", "GATEWAY_THREADS"]) {
             gw.threads = v
                 .parse()
@@ -213,6 +228,11 @@ impl Config {
                 .parse()
                 .context("ACPBOX_TURN_TIMEOUT_SECS must be an integer")?;
         }
+        if let Some(v) = env_first(&["ACPBOX_MCP_TIMEOUT_SECS", "MCP_TIMEOUT_SECS"]) {
+            gw.mcp_timeout_secs = v
+                .parse()
+                .context("ACPBOX_MCP_TIMEOUT_SECS must be an integer")?;
+        }
         if let Some(v) = env_first(&["ACPBOX_MAX_SESSIONS", "MAX_SESSIONS"]) {
             gw.max_sessions = v
                 .parse()
@@ -222,11 +242,17 @@ impl Config {
         if gw.workers < 1 {
             gw.workers = 1;
         }
+        if gw.max_workers < gw.workers {
+            gw.max_workers = gw.workers;
+        }
         if gw.max_sessions < 1 {
             gw.max_sessions = 1;
         }
         if gw.turn_timeout_secs < 1 {
             gw.turn_timeout_secs = 1;
+        }
+        if gw.mcp_timeout_secs == 0 {
+            gw.mcp_timeout_secs = default_mcp_timeout_secs();
         }
 
         Ok(Config { acp, gateway: gw })

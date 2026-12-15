@@ -1,7 +1,8 @@
 //! Session lifecycle manager bridging OpenAI HTTP turns with persistent/temporary
 //! ACP sessions and their session-bound MCP tool proxies.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -34,41 +35,256 @@ fn now_millis() -> u64 {
 /// One ACP subprocess worker with automatic crash recovery and metadata cache.
 pub struct Worker {
     id: usize,
+    total_workers: usize,
+    mcp_timeout_secs: i64,
     acp_config: AcpConfig,
-    agent: AsyncMutex<Arc<AcpAgent>>,
+    prepared_acp_config: StdMutex<Option<AcpConfig>>,
+    agent: AsyncMutex<Option<Arc<AcpAgent>>>,
     meta: AsyncMutex<Option<SessionMeta>>,
     active_sessions: AtomicUsize,
+    last_used_ms: AtomicU64,
+    mcp_notifications: broadcast::Sender<Value>,
+    active_session: StdMutex<Option<Arc<SessionState>>>,
+    last_exposed_tools: StdMutex<Option<Vec<McpToolDef>>>,
+    turn_owner: AsyncMutex<Option<String>>,
+    turn_notify: tokio::sync::Notify,
 }
 
 impl Worker {
+    /// Legacy eager-spawn constructor used before per-worker MCP config is available.
+    #[allow(dead_code)]
     pub async fn start(id: usize, acp_config: AcpConfig) -> Result<Arc<Self>> {
         let agent = AcpAgent::start(&acp_config).await?;
+        let (mcp_notifications, _) = broadcast::channel(32);
         Ok(Arc::new(Self {
             id,
+            total_workers: 1,
+            mcp_timeout_secs: 0,
             acp_config,
-            agent: AsyncMutex::new(agent),
+            prepared_acp_config: StdMutex::new(None),
+            agent: AsyncMutex::new(Some(agent)),
             meta: AsyncMutex::new(None),
             active_sessions: AtomicUsize::new(0),
+            last_used_ms: AtomicU64::new(now_millis()),
+            mcp_notifications,
+            active_session: StdMutex::new(None),
+            last_exposed_tools: StdMutex::new(None),
+            turn_owner: AsyncMutex::new(None),
+            turn_notify: tokio::sync::Notify::new(),
         }))
+    }
+
+    pub fn new_unstarted(
+        id: usize,
+        acp_config: AcpConfig,
+        total_workers: usize,
+        mcp_timeout_secs: i64,
+    ) -> Arc<Self> {
+        let (mcp_notifications, _) = broadcast::channel(32);
+        Arc::new(Self {
+            id,
+            total_workers,
+            mcp_timeout_secs,
+            acp_config,
+            prepared_acp_config: StdMutex::new(None),
+            agent: AsyncMutex::new(None),
+            meta: AsyncMutex::new(None),
+            active_sessions: AtomicUsize::new(0),
+            last_used_ms: AtomicU64::new(now_millis()),
+            mcp_notifications,
+            active_session: StdMutex::new(None),
+            last_exposed_tools: StdMutex::new(None),
+            turn_owner: AsyncMutex::new(None),
+            turn_notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn base_home(&self) -> PathBuf {
+        self.acp_config
+            .env
+            .get("HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    fn effective_home(&self) -> PathBuf {
+        self.base_home()
+            .join(".acpbox-workers")
+            .join(format!("worker-{}", self.id))
+    }
+
+    /// Copy any new/updated auth or settings files from `base_home` into this worker's
+    /// isolated home. If files changed while the worker has no active sessions, restart
+    /// the idle `agy acp` process on the next `ensure_agent()` call so it picks up the
+    /// fresh credentials automatically.
+    pub async fn sync_auth_if_idle(&self) {
+        let base = self.base_home();
+        let eff = self.effective_home();
+        match crate::mcp::sync_worker_auth_from_base_home(&base, &eff) {
+            Ok(true) => {
+                tracing::info!(
+                    worker = self.id,
+                    "synced updated auth/config from real home into worker"
+                );
+                if self.active_sessions.load(Ordering::Relaxed) == 0 {
+                    self.stop().await;
+                    *self.meta.lock().await = None;
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(
+                    worker = self.id,
+                    error = %e,
+                    "failed syncing auth/config from real home into worker"
+                );
+            }
+        }
+    }
+
+    pub async fn start_agent(&self, mcp_base_url: &str) -> Result<()> {
+        let mcp_url = format!("{mcp_base_url}/mcp/worker/{}", self.id);
+        let base_home = self.base_home();
+        let cfg = crate::mcp::write_worker_mcp_config(
+            self.id,
+            self.total_workers,
+            &base_home,
+            MCP_SERVER_NAME,
+            &mcp_url,
+            self.mcp_timeout_secs,
+        )?;
+        let mut worker_cfg = self.acp_config.clone();
+        worker_cfg.env.insert(
+            "HOME".into(),
+            cfg.effective_home.to_string_lossy().into_owned(),
+        );
+        worker_cfg.env.insert("ACPBOX_MCP_URL".into(), mcp_url);
+        worker_cfg.env.insert(
+            "ACPBOX_MCP_CONFIG_PATH".into(),
+            cfg.config_path.to_string_lossy().into_owned(),
+        );
+        *self.prepared_acp_config.lock().unwrap() = Some(worker_cfg.clone());
+        let agent = AcpAgent::start(&worker_cfg).await?;
+        let mut guard = self.agent.lock().await;
+        *guard = Some(agent);
+        Ok(())
+    }
+
+    pub fn active_session(&self) -> Option<Arc<SessionState>> {
+        self.active_session.lock().ok()?.clone()
+    }
+
+    pub fn subscribe_mcp_notifications(&self) -> broadcast::Receiver<Value> {
+        self.mcp_notifications.subscribe()
+    }
+
+    pub fn notify_tools_changed_if_needed(&self, tools: &[McpToolDef]) {
+        if let Ok(mut guard) = self.last_exposed_tools.lock() {
+            let changed = match guard.as_ref() {
+                Some(prev) => prev != tools,
+                None => true,
+            };
+            if changed {
+                *guard = Some(tools.to_vec());
+                drop(guard);
+                let _ = self
+                    .mcp_notifications
+                    .send(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
+            }
+        }
+    }
+
+    pub async fn acquire_turn_slot(&self, session: &Arc<SessionState>) {
+        loop {
+            // Create the future first so any intervening `notify_waiters` (including one
+            // fired between here and our re-check below) wakes us instead of being lost.
+            let notified = self.turn_notify.notified();
+            tokio::pin!(notified);
+            let mut owner = self.turn_owner.lock().await;
+            if owner.is_none() || owner.as_deref() == Some(session.mcp_id()) {
+                *owner = Some(session.mcp_id.clone());
+                break;
+            }
+            drop(owner);
+            notified.await;
+        }
+        // Now that we hold the slot, publish active session and notify tools changed.
+        self.touch_used();
+        if let Ok(mut guard) = self.active_session.lock() {
+            *guard = Some(Arc::clone(session));
+        }
+        self.notify_tools_changed_if_needed(&session.mcp_tools());
+    }
+
+    pub async fn release_turn_slot(&self, mcp_id: &str) {
+        let should_clear_active = {
+            let mut owner = self.turn_owner.lock().await;
+            if owner.as_deref() == Some(mcp_id) {
+                *owner = None;
+                true
+            } else {
+                false
+            }
+        };
+        if !should_clear_active {
+            return;
+        }
+        self.touch_used();
+        if let Ok(mut guard) = self.active_session.lock() {
+            if let Some(s) = guard.as_ref() {
+                if s.mcp_id == mcp_id {
+                    *guard = None;
+                }
+            }
+        }
+        self.notify_tools_changed_if_needed(&[]);
+        self.turn_notify.notify_waiters();
+    }
+
+    pub fn is_turn_busy(&self) -> bool {
+        self.turn_owner
+            .try_lock()
+            .map(|g| g.is_some())
+            .unwrap_or(true)
+    }
+
+    pub fn touch_used(&self) {
+        self.last_used_ms.store(now_millis(), Ordering::Relaxed);
+    }
+
+    pub fn last_used_ms(&self) -> u64 {
+        self.last_used_ms.load(Ordering::Relaxed)
     }
 
     pub async fn ensure_agent(&self) -> Result<Arc<AcpAgent>> {
         let mut guard = self.agent.lock().await;
-        if guard.is_dead().await {
-            tracing::warn!(
-                worker = self.id,
-                "ACP agent process exited; restarting worker"
-            );
-            let fresh = AcpAgent::start(&self.acp_config).await?;
-            *guard = Arc::clone(&fresh);
-            drop(guard);
-            *self.meta.lock().await = None;
-            return Ok(fresh);
+        if let Some(existing) = guard.as_ref() {
+            if !existing.is_dead().await {
+                return Ok(Arc::clone(existing));
+            }
         }
-        Ok(Arc::clone(&guard))
+        tracing::warn!(
+            worker = self.id,
+            "ACP agent process exited or not started; restarting worker"
+        );
+        let _ =
+            crate::mcp::sync_worker_auth_from_base_home(&self.base_home(), &self.effective_home());
+        let cfg = self
+            .prepared_acp_config
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| self.acp_config.clone());
+        let fresh = AcpAgent::start(&cfg).await?;
+        *guard = Some(Arc::clone(&fresh));
+        drop(guard);
+        *self.meta.lock().await = None;
+        Ok(fresh)
     }
 
     pub async fn meta(&self) -> SessionMeta {
+        self.sync_auth_if_idle().await;
         {
             let cached = self.meta.lock().await;
             if let Some(m) = cached.as_ref() {
@@ -101,7 +317,9 @@ impl Worker {
 
     pub async fn stop(&self) {
         let guard = self.agent.lock().await;
-        guard.stop().await;
+        if let Some(agent) = guard.as_ref() {
+            agent.stop().await;
+        }
     }
 }
 
@@ -130,7 +348,6 @@ pub struct SessionState {
     acp_session_id: StdRwLock<String>,
     acp_meta: StdRwLock<SessionMeta>,
     tools: StdRwLock<Vec<McpToolDef>>,
-    mcp_notif_tx: broadcast::Sender<Value>,
     event_tx: StdMutex<Option<mpsc::UnboundedSender<PromptEvent>>>,
     last_active_ms: AtomicU64,
     closed: AtomicBool,
@@ -176,17 +393,15 @@ impl SessionState {
         } else {
             false
         };
-        if changed {
-            let _ = self.mcp_notif_tx.send(json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/tools/list_changed",
-                "params": {},
-            }));
+        if changed
+            && self
+                .worker
+                .active_session()
+                .is_some_and(|active| active.mcp_id == self.mcp_id)
+        {
+            self.worker
+                .notify_tools_changed_if_needed(&self.mcp_tools());
         }
-    }
-
-    pub fn subscribe_mcp_notifications(&self) -> broadcast::Receiver<Value> {
-        self.mcp_notif_tx.subscribe()
     }
 
     fn send_event(&self, ev: PromptEvent) -> Result<(), String> {
@@ -284,7 +499,13 @@ pub struct TurnInput<'a> {
 type ResponseHistoryEntry = (Option<String>, Vec<NormalizedMessage>);
 
 pub struct SessionManager {
-    workers: Arc<Vec<Arc<Worker>>>,
+    acp_config: AcpConfig,
+    min_workers: usize,
+    max_workers: usize,
+    mcp_timeout_secs: i64,
+    next_worker_id: AtomicUsize,
+    workers: StdRwLock<BTreeMap<usize, Arc<Worker>>>,
+    scale_lock: AsyncMutex<()>,
     sessions: StdRwLock<HashMap<String, Arc<SessionState>>>,
     call_to_session: StdRwLock<HashMap<String, String>>,
     responses_history: StdRwLock<HashMap<String, ResponseHistoryEntry>>,
@@ -301,8 +522,24 @@ impl SessionManager {
         turn_timeout: Duration,
         max_sessions: usize,
     ) -> Arc<Self> {
+        let count = workers.len().max(1);
+        let acp_config = workers
+            .first()
+            .map(|w| w.acp_config.clone())
+            .unwrap_or_default();
+        let mcp_timeout_secs = workers.first().map(|w| w.mcp_timeout_secs).unwrap_or(1800);
+        let mut map = BTreeMap::new();
+        for w in workers.iter() {
+            map.insert(w.id, Arc::clone(w));
+        }
         let mgr = Arc::new(Self {
-            workers,
+            acp_config,
+            min_workers: count,
+            max_workers: count,
+            mcp_timeout_secs,
+            next_worker_id: AtomicUsize::new(count),
+            workers: StdRwLock::new(map),
+            scale_lock: AsyncMutex::new(()),
             sessions: StdRwLock::new(HashMap::new()),
             call_to_session: StdRwLock::new(HashMap::new()),
             responses_history: StdRwLock::new(HashMap::new()),
@@ -313,6 +550,61 @@ impl SessionManager {
         });
         Self::spawn_reaper(&mgr);
         mgr
+    }
+
+    pub fn new_unstarted(config: &crate::config::Config) -> Arc<Self> {
+        let min_workers = config.gateway.workers.max(1);
+        let max_workers = config.gateway.max_workers.max(min_workers);
+        let mut map = BTreeMap::new();
+        for i in 0..min_workers {
+            map.insert(
+                i,
+                Worker::new_unstarted(
+                    i,
+                    config.acp.clone(),
+                    max_workers,
+                    config.gateway.mcp_timeout_secs,
+                ),
+            );
+        }
+        let mgr = Arc::new(Self {
+            acp_config: config.acp.clone(),
+            min_workers,
+            max_workers,
+            mcp_timeout_secs: config.gateway.mcp_timeout_secs,
+            next_worker_id: AtomicUsize::new(min_workers),
+            workers: StdRwLock::new(map),
+            scale_lock: AsyncMutex::new(()),
+            sessions: StdRwLock::new(HashMap::new()),
+            call_to_session: StdRwLock::new(HashMap::new()),
+            responses_history: StdRwLock::new(HashMap::new()),
+            mcp_base_url: OnceLock::new(),
+            session_ttl: Duration::from_secs(config.gateway.session_ttl_secs),
+            turn_timeout: Duration::from_secs(config.gateway.turn_timeout_secs),
+            max_sessions: config.gateway.max_sessions.max(1),
+        });
+        Self::spawn_reaper(&mgr);
+        mgr
+    }
+
+    pub async fn start_workers(&self) -> Result<()> {
+        let base_url = self.mcp_base_url().to_string();
+        let workers = self.workers();
+        for worker in workers {
+            worker
+                .start_agent(&base_url)
+                .await
+                .map_err(|e| anyhow!("worker {} failed to start: {e}", worker.id))?;
+            tracing::info!(worker = worker.id, "ACP agent worker started");
+        }
+        Ok(())
+    }
+
+    pub fn get_worker(&self, worker_id: usize) -> Option<Arc<Worker>> {
+        self.workers
+            .read()
+            .ok()
+            .and_then(|map| map.get(&worker_id).cloned())
     }
 
     pub fn set_mcp_base_url(&self, base_url: String) {
@@ -326,8 +618,11 @@ impl SessionManager {
             .unwrap_or("http://127.0.0.1:8080")
     }
 
-    pub fn workers(&self) -> &[Arc<Worker>] {
-        &self.workers
+    pub fn workers(&self) -> Vec<Arc<Worker>> {
+        self.workers
+            .read()
+            .map(|map| map.values().cloned().collect())
+            .unwrap_or_default()
     }
 
     pub fn session_ttl(&self) -> Duration {
@@ -390,12 +685,74 @@ impl SessionManager {
         }
     }
 
-    fn pick_worker(&self) -> Arc<Worker> {
+    fn find_idle_worker(&self) -> Option<Arc<Worker>> {
         self.workers
-            .iter()
+            .read()
+            .ok()?
+            .values()
+            .filter(|w| !w.is_turn_busy())
             .min_by_key(|w| w.active_sessions.load(Ordering::Relaxed))
             .cloned()
+    }
+
+    fn pick_least_loaded_worker(&self) -> Arc<Worker> {
+        self.workers
+            .read()
+            .ok()
+            .and_then(|map| {
+                map.values()
+                    .min_by_key(|w| (w.is_turn_busy(), w.active_sessions.load(Ordering::Relaxed)))
+                    .cloned()
+            })
             .expect("at least one worker configured")
+    }
+
+    async fn pick_or_spawn_worker(&self) -> Result<Arc<Worker>, ApiError> {
+        if let Some(idle) = self.find_idle_worker() {
+            idle.touch_used();
+            return Ok(idle);
+        }
+
+        let _scale_guard = self.scale_lock.lock().await;
+        if let Some(idle) = self.find_idle_worker() {
+            idle.touch_used();
+            return Ok(idle);
+        }
+
+        let current_count = self.workers.read().map(|m| m.len()).unwrap_or(0);
+        if current_count < self.max_workers {
+            let id = self.next_worker_id.fetch_add(1, Ordering::Relaxed);
+            let worker = Worker::new_unstarted(
+                id,
+                self.acp_config.clone(),
+                self.max_workers,
+                self.mcp_timeout_secs,
+            );
+            if let Ok(mut map) = self.workers.write() {
+                map.insert(id, Arc::clone(&worker));
+            }
+            let base_url = self.mcp_base_url().to_string();
+            if let Err(e) = worker.start_agent(&base_url).await {
+                if let Ok(mut map) = self.workers.write() {
+                    map.remove(&id);
+                }
+                return Err(ApiError::server_error(format!(
+                    "failed to spawn dynamic ACP worker {id}: {e}"
+                )));
+            }
+            tracing::info!(
+                worker = id,
+                total_workers = current_count + 1,
+                max_workers = self.max_workers,
+                "dynamically spawned ACP worker"
+            );
+            worker.touch_used();
+            return Ok(worker);
+        }
+
+        let fallback = self.pick_least_loaded_worker();
+        fallback.touch_used();
+        Ok(fallback)
     }
 
     /// Acquire or create the appropriate `SessionState` for an incoming OpenAI request:
@@ -528,6 +885,8 @@ impl SessionManager {
             None
         };
 
+        session.worker.acquire_turn_slot(&session).await;
+
         let guard = ActiveStepGuard::new(Arc::clone(self), mcp_id);
         Ok(Some(PreparedTurn {
             sessions: Arc::clone(self),
@@ -597,6 +956,9 @@ impl SessionManager {
 
             // Prefix matches! Switch model if changed and send only the delta messages.
             candidate.touch();
+            if !input.mcp_tools.is_empty() {
+                candidate.worker.acquire_turn_slot(&candidate).await;
+            }
             let acp_sid = candidate.acp_session_id();
             if turn.current_model != input.model {
                 let meta = candidate
@@ -641,7 +1003,8 @@ impl SessionManager {
     ) -> Result<PreparedTurn, ApiError> {
         self.enforce_capacity().await;
 
-        let worker = self.pick_worker();
+        let worker = self.pick_or_spawn_worker().await?;
+        worker.sync_auth_if_idle().await;
         let agent = worker
             .ensure_agent()
             .await
@@ -649,7 +1012,6 @@ impl SessionManager {
 
         let mcp_id = uuid::Uuid::new_v4().simple().to_string();
         let with_mcp_tools = !input.mcp_tools.is_empty();
-        let (mcp_notif_tx, _) = broadcast::channel(32);
         let (dummy_tx, dummy_rx) = mpsc::unbounded_channel();
         drop(dummy_tx);
 
@@ -661,7 +1023,6 @@ impl SessionManager {
             acp_session_id: StdRwLock::new(String::new()),
             acp_meta: StdRwLock::new(SessionMeta::default()),
             tools: StdRwLock::new(input.mcp_tools),
-            mcp_notif_tx,
             event_tx: StdMutex::new(None),
             last_active_ms: AtomicU64::new(now_millis()),
             closed: AtomicBool::new(false),
@@ -683,17 +1044,14 @@ impl SessionManager {
 
         let mut turn = Arc::clone(&session.turn).lock_owned().await;
 
-        let mcp_servers = if with_mcp_tools {
-            let mcp_url = format!("{}/mcp/{mcp_id}", self.mcp_base_url());
-            let entry = agent
-                .build_mcp_server_entry(MCP_SERVER_NAME, &mcp_url)
-                .map_err(|e| ApiError::server_error(e.to_string()))?;
-            vec![entry]
-        } else {
-            Vec::new()
-        };
+        // Bind tool-using sessions to the worker's static MCP endpoint before `session/new`
+        // so any tool discovery sees only this session's tools. Tool-less sessions do not
+        // need the MCP slot and can run concurrently on the same worker.
+        if with_mcp_tools {
+            worker.acquire_turn_slot(&session).await;
+        }
 
-        let (acp_sid, meta, _) = match agent.session_new(mcp_servers, self.turn_timeout).await {
+        let (acp_sid, meta, _) = match agent.session_new(Vec::new(), self.turn_timeout).await {
             Ok(res) => res,
             Err(e) => {
                 drop(turn);
@@ -819,6 +1177,8 @@ impl SessionManager {
             }
             session.agent.session_close(&acp_sid).await;
         }
+
+        session.worker.release_turn_slot(&session.mcp_id).await;
     }
 
     pub async fn shutdown_all(&self) {
@@ -830,7 +1190,7 @@ impl SessionManager {
         for id in ids {
             self.close_and_remove_session(&id, true).await;
         }
-        for w in self.workers.iter() {
+        for w in self.workers() {
             w.stop().await;
         }
     }
@@ -868,6 +1228,33 @@ impl SessionManager {
                 for id in expired {
                     tracing::debug!(mcp_session = %id, "reaping expired session");
                     mgr.close_and_remove_session(&id, true).await;
+                }
+
+                // Reap dynamically scaled-up workers once they have no active sessions and
+                // have been idle for the session TTL (preserving `min_workers` warm workers).
+                let extra_idle: Vec<Arc<Worker>> = mgr
+                    .workers
+                    .write()
+                    .map(|mut map| {
+                        let removable_ids: Vec<usize> = map
+                            .iter()
+                            .filter(|(&id, w)| {
+                                id >= mgr.min_workers
+                                    && w.active_sessions.load(Ordering::Relaxed) == 0
+                                    && !w.is_turn_busy()
+                                    && w.last_used_ms() < cutoff
+                            })
+                            .map(|(&id, _)| id)
+                            .collect();
+                        removable_ids
+                            .into_iter()
+                            .filter_map(|id| map.remove(&id))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for w in extra_idle {
+                    tracing::info!(worker = w.id, "reaping idle dynamic ACP worker");
+                    w.stop().await;
                 }
             }
         });
@@ -1112,6 +1499,10 @@ impl PreparedTurn {
         self.turn.prompt_task = None;
         self.guard.disarm();
         self.session.touch();
+        self.session
+            .worker
+            .release_turn_slot(self.session.mcp_id())
+            .await;
 
         if self.sessions.session_ttl().is_zero() || final_assistant_text.is_none() {
             let sessions = Arc::clone(&self.sessions);

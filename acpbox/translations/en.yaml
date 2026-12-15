@@ -27,7 +27,11 @@ configuration:
   workers:
     name: Gateway workers
     description: >-
-      Number of Uvicorn worker processes. Each worker spawns one persistent 'agy acp' subprocess.
+      Minimum number of persistent 'agy acp' workers started on boot.
+  max_workers:
+    name: Maximum dynamic workers
+    description: >-
+      Maximum number of isolated 'agy acp' workers that can be spawned on demand for concurrent sessions (default 8).
   workspace:
     name: Workspace directory
     description: >-
@@ -60,3 +64,7 @@ configuration:
     name: Extra environment variables
     description: >-
       Additional environment variables passed to the 'agy acp' subprocess in KEY=VALUE format.
+  mcp_timeout_secs:
+    name: MCP tool timeout (seconds)
+    description: >-
+      Timeout in seconds for MCP tools invoked through the gateway. Default is 1800 (30 minutes); set -1 to disable the timeout. A value of 0 falls back to the default.

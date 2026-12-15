@@ -47,6 +47,7 @@ Configure your OpenAI-compatible integration in Home Assistant (such as **Extend
 
 ## Configuration Notes
 
-- **`workers`**: Controls how many Uvicorn worker processes ACPBox runs. Each worker keeps one persistent `agy acp` subprocess open, so higher counts increase memory usage. `1` is recommended for Home Assistant unless you handle concurrent requests.
+- **`workers` & `max_workers`**: `workers` (default `1`) is the minimum number of persistent `agy acp` workers started on boot. When concurrent tool-using sessions arrive while all existing workers are busy, the gateway dynamically scales up isolated workers up to `max_workers` (default `8`) and automatically reaps extra idle workers after the session TTL.
+- **`mcp_timeout_secs`**: Timeout in seconds written as `timeoutSeconds` in each worker's generated `mcp_config.json` for proxied client tools (default `1800` = 30 minutes; set `-1` to disable Antigravity's MCP timeout; `0` falls back to `1800`).
 - **`sandbox` & `dangerously_skip_permissions`**: `sandbox` (`true` by default) passes `--sandbox` to `agy acp`. Keep `dangerously_skip_permissions` set to `false` unless you specifically need non-interactive tool auto-approval in a controlled workspace.
-- **Persistence**: All Antigravity CLI state (`~/.gemini/antigravity-cli`), keyring data, and the default `/data/workspace` directory are stored under `/data`, which Home Assistant preserves across app updates and restarts.
+- **Persistence**: All Antigravity CLI state (`~/.gemini/antigravity-cli`), keyring data, and the default `/data/workspace` directory are stored under `/data`, which Home Assistant preserves across app updates and restarts. Authenticate once in `/data/home` (via the console); each worker runs with an isolated `HOME` under `/data/home/.acpbox-workers/worker-<id>` and automatically copies auth credentials, keyrings, and CLI settings from `/data/home` so concurrent workers never collide on `mcp_config.json` or runtime databases.

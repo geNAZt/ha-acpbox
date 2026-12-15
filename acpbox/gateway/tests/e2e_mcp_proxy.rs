@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use acpbox_gateway::app::{build_router, loopback_mcp_base_url, start_workers_and_sessions};
+use acpbox_gateway::app::{build_router, loopback_mcp_base_url};
 use acpbox_gateway::config::{AcpConfig, Config, GatewayConfig};
 use acpbox_gateway::session::SessionManager;
 use serde_json::{json, Value};
@@ -30,7 +30,6 @@ perm_req_counter = 10000
 set_model_calls = []
 closed_sessions = []
 cancelled_sessions = []
-STDIO_ONLY = os.environ.get("MOCK_STDIO_ONLY") == "1"
 
 def send(obj):
     with send_lock:
@@ -81,17 +80,16 @@ def handle_session_new(req_id, params):
     global session_counter
     session_counter += 1
     sid = f"acp-sess-{session_counter}"
-    mcp_servers = params.get("mcpServers") or []
     mcp_url = None
-    mcp_stdio_cmd = None
     discovered_tools = []
 
-    if mcp_servers:
-        srv = mcp_servers[0]
-        if srv.get("type") == "http":
-            mcp_url = srv["url"]
-        elif "command" in srv:
-            mcp_stdio_cmd = [srv["command"]] + list(srv.get("args") or [])
+    # Antigravity reads static MCP servers from `$HOME/.gemini/config/mcp_config.json`.
+    cfg_path = os.path.join(os.environ.get("HOME", ""), ".gemini", "config", "mcp_config.json")
+    if os.path.exists(cfg_path):
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        entry = (cfg.get("mcpServers") or {}).get("client_tools") or {}
+        mcp_url = entry.get("url") or entry.get("serverUrl")
 
     if mcp_url:
         # Mirror Antigravity's exact MCP discovery + handshake sequence
@@ -109,22 +107,9 @@ def handle_session_new(req_id, params):
         status, tools_res = mcp_post(mcp_url, {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})
         assert status == 200
         discovered_tools = tools_res["result"]["tools"]
-    elif mcp_stdio_cmd:
-        proc = subprocess.Popen(mcp_stdio_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n")
-        proc.stdin.flush()
-        init_line = json.loads(proc.stdout.readline())
-        assert "result" in init_line
-        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}) + "\n")
-        proc.stdin.flush()
-        tools_line = json.loads(proc.stdout.readline())
-        discovered_tools = tools_line["result"]["tools"]
-        proc.stdin.close()
-        proc.wait(timeout=5)
 
     sessions[sid] = {
         "mcp_url": mcp_url,
-        "mcp_stdio_cmd": mcp_stdio_cmd,
         "tools": discovered_tools,
         "prompt_count": 0,
         "model": "gemini-4-carbon-medium",
@@ -265,27 +250,14 @@ def handle_prompt(req_id, params):
         send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
         return
 
-    if "SINGLE_TOOL" in prompt_text and (mcp_url or sess.get("mcp_stdio_cmd")):
+    if "SINGLE_TOOL" in prompt_text and mcp_url:
         tool_names = [t["name"] for t in sess["tools"]]
-        if mcp_url:
-            _, r = mcp_post(mcp_url, {
-                "jsonrpc": "2.0",
-                "id": 30,
-                "method": "tools/call",
-                "params": {"name": tool_names[0], "arguments": {"query": "status"}}
-            })
-        else:
-            proc = subprocess.Popen(sess["mcp_stdio_cmd"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-            proc.stdin.write(json.dumps({
-                "jsonrpc": "2.0",
-                "id": 30,
-                "method": "tools/call",
-                "params": {"name": tool_names[0], "arguments": {"query": "status"}}
-            }) + "\n")
-            proc.stdin.flush()
-            r = json.loads(proc.stdout.readline())
-            proc.stdin.close()
-            proc.wait(timeout=5)
+        _, r = mcp_post(mcp_url, {
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "tools/call",
+            "params": {"name": tool_names[0], "arguments": {"query": "status"}}
+        })
         ans = r["result"]["content"][0]["text"]
         send({
             "jsonrpc": "2.0",
@@ -333,7 +305,7 @@ for raw_line in sys.stdin:
         continue
 
     if method == "initialize":
-        mcp_caps = {} if STDIO_ONLY else {"http": True}
+        mcp_caps = {"http": True}
         send({
             "jsonrpc": "2.0",
             "id": msg_id,
@@ -373,21 +345,25 @@ struct TestHarness {
 
 impl TestHarness {
     async fn start(session_ttl_secs: u64) -> Self {
-        Self::start_with_opts(session_ttl_secs, false).await
+        Self::start_with_options(session_ttl_secs, 1, 8, 1800).await
     }
 
-    async fn start_with_opts(session_ttl_secs: u64, stdio_only: bool) -> Self {
-        std::env::set_var("ACPBOX_GATEWAY_BIN", env!("CARGO_BIN_EXE_acpbox-gateway"));
+    async fn start_with_options(
+        session_ttl_secs: u64,
+        workers: usize,
+        max_workers: usize,
+        mcp_timeout_secs: i64,
+    ) -> Self {
         let dir = std::env::temp_dir().join(format!("acpbox-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create temp test dir");
         let script_path = dir.join("mock_acp.py");
         std::fs::write(&script_path, MOCK_ACP_AGENT_PY).expect("write mock_acp.py");
         let workspace = dir.join("workspace");
+        let home_dir = dir.join("home");
+        std::fs::create_dir_all(&home_dir).expect("create temp home dir");
 
         let mut acp_env = std::collections::HashMap::new();
-        if stdio_only {
-            acp_env.insert("MOCK_STDIO_ONLY".into(), "1".into());
-        }
+        acp_env.insert("HOME".into(), home_dir.to_string_lossy().into_owned());
 
         let config = Config {
             acp: AcpConfig {
@@ -404,25 +380,27 @@ impl TestHarness {
             gateway: GatewayConfig {
                 host: "127.0.0.1".into(),
                 port: 0,
-                workers: 1,
+                workers,
+                max_workers,
                 threads: 1,
                 session_ttl_secs,
                 turn_timeout_secs: 15,
+                mcp_timeout_secs,
                 max_sessions: 32,
             },
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
-        let sessions = start_workers_and_sessions(&config)
-            .await
-            .expect("start workers");
+        let sessions = SessionManager::new_unstarted(&config);
         sessions.set_mcp_base_url(loopback_mcp_base_url(addr));
         let router = build_router(Arc::clone(&sessions));
 
         tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
+
+        sessions.start_workers().await.expect("start workers");
 
         Self {
             addr,
@@ -1027,58 +1005,6 @@ async fn temporary_mcp_session_stays_alive_during_tool_call_and_closes_when_ttl_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stdio_mcp_bridge_fallback_works_for_stdio_only_acp_agents() {
-    let h = TestHarness::start_with_opts(300, true).await;
-
-    let mut messages = vec![json!({"role": "user", "content": "SINGLE_TOOL via stdio bridge"})];
-    let (status, r1) = h
-        .post_json(
-            "/v1/chat/completions",
-            json!({
-                "model": "gemini-4-carbon-medium",
-                "messages": messages,
-                "tools": [{
-                    "type": "function",
-                    "function": {"name": "stdio_bridged_tool", "parameters": {"type": "object"}}
-                }]
-            }),
-        )
-        .await;
-    assert_eq!(status, 200);
-    assert_eq!(r1["choices"][0]["finish_reason"], "tool_calls");
-    let tc = &r1["choices"][0]["message"]["tool_calls"][0];
-    assert_eq!(tc["function"]["name"], "stdio_bridged_tool");
-
-    messages.push(r1["choices"][0]["message"].clone());
-    messages.push(json!({
-        "role": "tool",
-        "tool_call_id": tc["id"],
-        "content": "BRIDGED_OK"
-    }));
-
-    let (status, r2) = h
-        .post_json(
-            "/v1/chat/completions",
-            json!({
-                "model": "gemini-4-carbon-medium",
-                "messages": messages,
-                "tools": [{
-                    "type": "function",
-                    "function": {"name": "stdio_bridged_tool", "parameters": {"type": "object"}}
-                }]
-            }),
-        )
-        .await;
-    assert_eq!(status, 200);
-    assert_eq!(
-        r2["choices"][0]["message"]["content"],
-        "Tool returned: BRIDGED_OK"
-    );
-
-    h.sessions.shutdown_all().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn client_disconnect_mid_turn_cancels_acp_prompt_and_closes_session() {
     let h = TestHarness::start(300).await;
 
@@ -1116,6 +1042,355 @@ async fn client_disconnect_mid_turn_cancels_acp_prompt_and_closes_session() {
         text.contains("cancelled=1") && text.contains("closed=1"),
         "expected dropped client connection to cancel & close orphaned ACP session, got: {text}"
     );
+
+    h.sessions.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn static_mcp_config_writes_timeout_and_preserves_existing_servers() {
+    // 1. Default TestHarness writes 1800s (30 min) timeout to home/.gemini/config/mcp_config.json.
+    let h = TestHarness::start(300).await;
+    let cfg_path = h
+        .script_dir
+        .join("home/.acpbox-workers/worker-0/.gemini/config/mcp_config.json");
+    let raw = std::fs::read_to_string(&cfg_path).expect("read generated mcp_config.json");
+    let cfg: Value = serde_json::from_str(&raw).expect("parse mcp_config.json");
+    let entry = &cfg["mcpServers"]["client_tools"];
+    assert_eq!(
+        entry["url"],
+        json!(format!("http://{}/mcp/worker/0", h.addr))
+    );
+    assert_eq!(entry["timeoutSeconds"], json!(1800));
+    h.sessions.shutdown_all().await;
+
+    // 2. Custom negative timeout (-1 = disabled) preserves existing user MCP servers.
+    let tmp = std::env::temp_dir().join(format!("acpbox-mcp-cfg-{}", uuid::Uuid::new_v4()));
+    let cfg_dir = tmp.join(".gemini/config");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("mcp_config.json"),
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "custom-server": {
+                    "url": "https://example.com/mcp",
+                    "timeoutSeconds": 600
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let out = acpbox_gateway::mcp::write_worker_mcp_config(
+        0,
+        1,
+        &tmp,
+        "client_tools",
+        "http://127.0.0.1:8080/mcp/worker/0",
+        -1,
+    )
+    .expect("write_worker_mcp_config");
+    let merged: Value =
+        serde_json::from_str(&std::fs::read_to_string(&out.config_path).unwrap()).unwrap();
+    assert_eq!(
+        merged["mcpServers"]["custom-server"]["url"],
+        json!("https://example.com/mcp")
+    );
+    assert_eq!(
+        merged["mcpServers"]["client_tools"]["url"],
+        json!("http://127.0.0.1:8080/mcp/worker/0")
+    );
+    assert_eq!(
+        merged["mcpServers"]["client_tools"]["timeoutSeconds"],
+        json!(-1)
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_worker_static_mcp_isolates_concurrent_tool_sessions() {
+    let h = TestHarness::start_with_options(300, 2, 8, 2400).await;
+
+    // Verify both workers received isolated HOME dirs and static mcp_config.json files.
+    for worker_id in 0..2 {
+        let cfg_path = h.script_dir.join(format!(
+            "home/.acpbox-workers/worker-{worker_id}/.gemini/config/mcp_config.json"
+        ));
+        let cfg: Value = serde_json::from_str(
+            &std::fs::read_to_string(&cfg_path).expect("read worker mcp_config.json"),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg["mcpServers"]["client_tools"]["url"],
+            json!(format!("http://{}/mcp/worker/{worker_id}", h.addr))
+        );
+        assert_eq!(
+            cfg["mcpServers"]["client_tools"]["timeoutSeconds"],
+            json!(2400)
+        );
+    }
+
+    // Session 1 suspends mid-tool-call on one worker.
+    let mut s1_messages = vec![json!({"role": "user", "content": "CHAIN_TOOLS session 1"})];
+    let (status1, r1) = h
+        .post_json(
+            "/v1/chat/completions",
+            json!({
+                "model": "claude-sonnet-5-5-high",
+                "messages": s1_messages,
+                "tools": sample_tools(),
+            }),
+        )
+        .await;
+    assert_eq!(status1, 200);
+    assert_eq!(r1["choices"][0]["finish_reason"], "tool_calls");
+    let s1_call_id = r1["choices"][0]["message"]["tool_calls"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // While Session 1 is suspended, Session 2 (ALSO with tools) runs on the second worker without blocking!
+    let mut s2_messages = vec![json!({"role": "user", "content": "PARALLEL_TOOLS session 2"})];
+    let (status2, r2) = h
+        .post_json(
+            "/v1/chat/completions",
+            json!({
+                "model": "gemini-4-carbon-medium",
+                "messages": s2_messages,
+                "tools": sample_tools(),
+            }),
+        )
+        .await;
+    assert_eq!(status2, 200);
+    assert_eq!(r2["choices"][0]["finish_reason"], "tool_calls");
+    let s2_tcs = r2["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .unwrap();
+    assert_eq!(s2_tcs.len(), 2);
+
+    // Finish Session 2 first.
+    s2_messages.push(r2["choices"][0]["message"].clone());
+    for tc in s2_tcs {
+        s2_messages.push(json!({
+            "role": "tool",
+            "tool_call_id": tc["id"],
+            "content": "ok"
+        }));
+    }
+    let (status2_end, r2_end) = h
+        .post_json(
+            "/v1/chat/completions",
+            json!({
+                "model": "gemini-4-carbon-medium",
+                "messages": s2_messages,
+                "tools": sample_tools(),
+            }),
+        )
+        .await;
+    assert_eq!(status2_end, 200);
+    assert_eq!(r2_end["choices"][0]["finish_reason"], "stop");
+
+    // Resume Session 1 through its chained tool calls to completion.
+    s1_messages.push(r1["choices"][0]["message"].clone());
+    s1_messages.push(json!({
+        "role": "tool",
+        "tool_call_id": s1_call_id,
+        "content": "api.rs"
+    }));
+    let (status1_mid, r1_mid) = h
+        .post_json(
+            "/v1/chat/completions",
+            json!({
+                "model": "claude-sonnet-5-5-high",
+                "messages": s1_messages,
+                "tools": sample_tools(),
+            }),
+        )
+        .await;
+    assert_eq!(status1_mid, 200);
+    assert_eq!(r1_mid["choices"][0]["finish_reason"], "tool_calls");
+    let s1_call_id_2 = r1_mid["choices"][0]["message"]["tool_calls"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    s1_messages.push(r1_mid["choices"][0]["message"].clone());
+    s1_messages.push(json!({
+        "role": "tool",
+        "tool_call_id": s1_call_id_2,
+        "content": "fn main() {}"
+    }));
+    let (status1_end, r1_end) = h
+        .post_json(
+            "/v1/chat/completions",
+            json!({
+                "model": "claude-sonnet-5-5-high",
+                "messages": s1_messages,
+                "tools": sample_tools(),
+            }),
+        )
+        .await;
+    assert_eq!(status1_end, 200);
+    assert_eq!(r1_end["choices"][0]["finish_reason"], "stop");
+
+    h.sessions.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dynamic_worker_scales_up_on_concurrent_tool_sessions() {
+    // Start with 1 warm worker and max_workers = 8.
+    let h = TestHarness::start_with_options(300, 1, 8, 1800).await;
+    assert_eq!(h.sessions.workers().len(), 1);
+
+    // Session 1 suspends mid-tool-call on worker 0.
+    let mut s1_messages = vec![json!({"role": "user", "content": "CHAIN_TOOLS dynamic 1"})];
+    let (status1, r1) = h
+        .post_json(
+            "/v1/chat/completions",
+            json!({
+                "model": "claude-sonnet-5-5-high",
+                "messages": s1_messages,
+                "tools": sample_tools(),
+            }),
+        )
+        .await;
+    assert_eq!(status1, 200);
+    assert_eq!(r1["choices"][0]["finish_reason"], "tool_calls");
+    let s1_call_id = r1["choices"][0]["message"]["tool_calls"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // While worker 0 is busy with Session 1, Session 2 (with tools) triggers dynamic scale-up to worker 1!
+    let mut s2_messages = vec![json!({"role": "user", "content": "PARALLEL_TOOLS dynamic 2"})];
+    let (status2, r2) = h
+        .post_json(
+            "/v1/chat/completions",
+            json!({
+                "model": "gemini-4-carbon-medium",
+                "messages": s2_messages,
+                "tools": sample_tools(),
+            }),
+        )
+        .await;
+    assert_eq!(status2, 200);
+    assert_eq!(r2["choices"][0]["finish_reason"], "tool_calls");
+    assert_eq!(
+        h.sessions.workers().len(),
+        2,
+        "expected dynamic scale-up to 2 workers"
+    );
+
+    let w1_cfg_path = h
+        .script_dir
+        .join("home/.acpbox-workers/worker-1/.gemini/config/mcp_config.json");
+    let w1_cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(&w1_cfg_path).unwrap()).unwrap();
+    assert_eq!(
+        w1_cfg["mcpServers"]["client_tools"]["url"],
+        json!(format!("http://{}/mcp/worker/1", h.addr))
+    );
+    assert_eq!(
+        w1_cfg["mcpServers"]["client_tools"]["timeoutSeconds"],
+        json!(1800)
+    );
+
+    // Complete Session 2.
+    s2_messages.push(r2["choices"][0]["message"].clone());
+    for tc in r2["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .unwrap()
+    {
+        s2_messages.push(json!({"role": "tool", "tool_call_id": tc["id"], "content": "ok"}));
+    }
+    let (s2_end_status, s2_end) = h
+        .post_json(
+            "/v1/chat/completions",
+            json!({
+                "model": "gemini-4-carbon-medium",
+                "messages": s2_messages,
+                "tools": sample_tools(),
+            }),
+        )
+        .await;
+    assert_eq!(s2_end_status, 200);
+    assert_eq!(s2_end["choices"][0]["finish_reason"], "stop");
+
+    // Complete Session 1.
+    s1_messages.push(r1["choices"][0]["message"].clone());
+    s1_messages.push(json!({"role": "tool", "tool_call_id": s1_call_id, "content": "api.rs"}));
+    let (_, r1_mid) = h
+        .post_json(
+            "/v1/chat/completions",
+            json!({
+                "model": "claude-sonnet-5-5-high",
+                "messages": s1_messages,
+                "tools": sample_tools(),
+            }),
+        )
+        .await;
+    let s1_call_id_2 = r1_mid["choices"][0]["message"]["tool_calls"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    s1_messages.push(r1_mid["choices"][0]["message"].clone());
+    s1_messages
+        .push(json!({"role": "tool", "tool_call_id": s1_call_id_2, "content": "fn main() {}"}));
+    let (s1_end_status, s1_end) = h
+        .post_json(
+            "/v1/chat/completions",
+            json!({
+                "model": "claude-sonnet-5-5-high",
+                "messages": s1_messages,
+                "tools": sample_tools(),
+            }),
+        )
+        .await;
+    assert_eq!(s1_end_status, 200);
+    assert_eq!(s1_end["choices"][0]["finish_reason"], "stop");
+
+    h.sessions.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejects_unknown_or_leaked_tool_name_in_tools_call() {
+    let h = TestHarness::start(300).await;
+
+    // Suspend a session on worker 0 that only exposes `list_directory` and `read_file`.
+    let (status, r1) = h
+        .post_json(
+            "/v1/chat/completions",
+            json!({
+                "model": "claude-sonnet-5-5-high",
+                "messages": [{"role": "user", "content": "CHAIN_TOOLS check allowlist"}],
+                "tools": sample_tools(),
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(r1["choices"][0]["finish_reason"], "tool_calls");
+
+    // Calling a tool not in the active session's allowlist must be rejected immediately.
+    let (mcp_status, mcp_resp) = h
+        .post_json(
+            "/mcp/worker/0",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "leaked_tool_from_other_session",
+                    "arguments": {}
+                }
+            }),
+        )
+        .await;
+    assert_eq!(mcp_status, 200);
+    assert_eq!(mcp_resp["result"]["isError"], json!(true));
+    assert!(mcp_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("not available in the active session"));
 
     h.sessions.shutdown_all().await;
 }

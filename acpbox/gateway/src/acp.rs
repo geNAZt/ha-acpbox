@@ -308,33 +308,6 @@ impl AcpAgent {
         let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
     }
 
-    /// Build an ACP `McpServer` entry pointing at `http_url`.
-    /// Uses native HTTP MCP when advertised by the agent (`agy acp`), or falls
-    /// back to running this binary in `--mcp-stdio-proxy` bridge mode for
-    /// stdio-only ACP agents.
-    pub fn build_mcp_server_entry(&self, name: &str, http_url: &str) -> Result<Value> {
-        if self.capabilities.mcp_http {
-            Ok(json!({
-                "type": "http",
-                "name": name,
-                "url": http_url,
-                "headers": [],
-            }))
-        } else {
-            let exe = std::env::var("ACPBOX_GATEWAY_BIN")
-                .map(PathBuf::from)
-                .ok()
-                .or_else(|| std::env::current_exe().ok())
-                .context("failed to resolve gateway executable for MCP stdio bridge")?;
-            Ok(json!({
-                "name": name,
-                "command": exe.to_string_lossy(),
-                "args": ["--mcp-stdio-proxy", http_url],
-                "env": [],
-            }))
-        }
-    }
-
     pub async fn session_new(
         &self,
         mcp_servers: Vec<Value>,

@@ -11,15 +11,13 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 
 use crate::openai::new_tool_call_id;
@@ -228,17 +226,108 @@ pub fn normalize_tool_arguments(args: Option<&Value>) -> String {
     }
 }
 
-// ---------- Axum HTTP / SSE MCP Endpoint Handlers ----------
+// ---------- Shared tools/call handling ----------
 
-pub async fn mcp_post_handler(
-    State(sessions): State<Arc<SessionManager>>,
-    Path(session_id): Path<String>,
-    body: String,
-) -> Response {
-    let Some(session) = sessions.get_session(&session_id) else {
-        return (StatusCode::NOT_FOUND, "unknown or expired MCP session").into_response();
+async fn handle_tools_call(
+    sessions: &Arc<SessionManager>,
+    session: &Arc<SessionState>,
+    id: Value,
+    params: &Value,
+) -> Value {
+    let Some(name) = params
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+    else {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32602,
+                "message": "tools/call requires a non-empty tool name",
+            }
+        });
+    };
+
+    let arguments = normalize_tool_arguments(params.get("arguments"));
+    if !session.mcp_tools().iter().any(|t| t.name == name) {
+        tracing::warn!(
+            mcp_session = %session.mcp_id(),
+            tool = %name,
+            "rejecting MCP tool call for tool not exposed to active session"
+        );
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "content": [{
+                    "type": "text",
+                    "text": format!("Tool '{name}' is not available in the active session."),
+                }],
+                "isError": true,
+            }
+        });
+    }
+    let call_id = new_tool_call_id();
+    let (tx, rx) = oneshot::channel::<McpToolResult>();
+
+    tracing::debug!(
+        mcp_session = %session.mcp_id(),
+        call_id = %call_id,
+        tool = %name,
+        "MCP tool call intercepted; suspending until OpenAI client provides tool result"
+    );
+
+    if let Err(reason) = sessions.enqueue_tool_call(
+        session,
+        PendingToolCall {
+            id: call_id.clone(),
+            name,
+            arguments,
+            responder: tx,
+        },
+    ) {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "content": [{"type": "text", "text": reason}],
+                "isError": true,
+            }
+        });
+    }
+
+    let tool_result = match rx.await {
+        Ok(res) => res,
+        Err(_) => McpToolResult::text(
+            "Tool execution aborted because the client session ended.",
+            true,
+        ),
     };
     session.touch();
+
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "content": tool_result.content,
+            "isError": tool_result.is_error,
+        }
+    })
+}
+
+// ---------- Static Worker HTTP / SSE MCP Endpoint Handlers ----------
+
+pub async fn mcp_worker_post_handler(
+    State(sessions): State<Arc<SessionManager>>,
+    Path(worker_id): Path<usize>,
+    body: String,
+) -> Response {
+    let Some(worker) = sessions.get_worker(worker_id) else {
+        return (StatusCode::NOT_FOUND, "unknown or expired worker").into_response();
+    };
 
     let payload: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
@@ -248,7 +337,7 @@ pub async fn mcp_post_handler(
                 "id": null,
                 "error": {"code": -32700, "message": format!("Parse error: {e}")},
             });
-            return json_response(StatusCode::OK, &session_id, &err);
+            return worker_json_response(StatusCode::OK, worker_id, &err);
         }
     };
 
@@ -260,47 +349,45 @@ pub async fn mcp_post_handler(
                     "id": null,
                     "error": {"code": -32600, "message": "Invalid empty batch"},
                 });
-                return json_response(StatusCode::OK, &session_id, &err);
+                return worker_json_response(StatusCode::OK, worker_id, &err);
             }
             let mut responses = Vec::new();
             for item in items {
-                if let Some(resp) = dispatch_rpc(&sessions, &session, item).await {
+                if let Some(resp) = dispatch_worker_rpc(&sessions, &worker, item).await {
                     responses.push(resp);
                 }
             }
             if responses.is_empty() {
-                accepted_response(&session_id)
+                worker_accepted_response(worker_id)
             } else {
-                json_response(StatusCode::OK, &session_id, &Value::Array(responses))
+                worker_json_response(StatusCode::OK, worker_id, &Value::Array(responses))
             }
         }
-        single => match dispatch_rpc(&sessions, &session, single).await {
-            Some(resp) => json_response(StatusCode::OK, &session_id, &resp),
-            None => accepted_response(&session_id),
+        single => match dispatch_worker_rpc(&sessions, &worker, single).await {
+            Some(resp) => worker_json_response(StatusCode::OK, worker_id, &resp),
+            None => worker_accepted_response(worker_id),
         },
     }
 }
 
-pub async fn mcp_get_handler(
+pub async fn mcp_worker_get_handler(
     State(sessions): State<Arc<SessionManager>>,
-    Path(session_id): Path<String>,
+    Path(worker_id): Path<usize>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(session) = sessions.get_session(&session_id) else {
-        return (StatusCode::NOT_FOUND, "unknown or expired MCP session").into_response();
-    };
-    session.touch();
-
     let accepts_sse = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|s| s.contains("text/event-stream"));
-
     if !accepts_sse {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
 
-    let rx = session.subscribe_mcp_notifications();
+    let Some(worker) = sessions.get_worker(worker_id) else {
+        return (StatusCode::NOT_FOUND, "unknown or expired worker").into_response();
+    };
+
+    let rx = worker.subscribe_mcp_notifications();
     let stream = futures::stream::unfold(rx, |mut receiver| async move {
         loop {
             match receiver.recv().await {
@@ -319,25 +406,22 @@ pub async fn mcp_get_handler(
     let mut resp = Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response();
-    if let Ok(hv) = HeaderValue::from_str(&session_id) {
+    if let Ok(hv) = HeaderValue::from_str(&format!("worker-{worker_id}")) {
         resp.headers_mut().insert("mcp-session-id", hv);
     }
     resp
 }
 
-pub async fn mcp_delete_handler(
-    State(sessions): State<Arc<SessionManager>>,
-    Path(session_id): Path<String>,
+pub async fn mcp_worker_delete_handler(
+    State(_sessions): State<Arc<SessionManager>>,
+    Path(_worker_id): Path<usize>,
 ) -> Response {
-    if let Some(session) = sessions.get_session(&session_id) {
-        session.touch();
-    }
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn dispatch_rpc(
+async fn dispatch_worker_rpc(
     sessions: &Arc<SessionManager>,
-    session: &Arc<SessionState>,
+    worker: &std::sync::Arc<crate::session::Worker>,
     msg: Value,
 ) -> Option<Value> {
     let id = msg.get("id").cloned();
@@ -346,7 +430,7 @@ async fn dispatch_rpc(
     let params = msg.get("params").unwrap_or(&Value::Null);
 
     if is_notification {
-        tracing::debug!(mcp_session = %session.mcp_id(), method, "MCP notification received");
+        tracing::debug!(method, "MCP worker notification received");
         return None;
     }
     let id = id.unwrap_or(Value::Null);
@@ -385,84 +469,6 @@ async fn dispatch_rpc(
             "result": {},
         })),
 
-        "tools/list" => {
-            let tools = session.mcp_tools();
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "tools": tools,
-                }
-            }))
-        }
-
-        "tools/call" => {
-            let Some(name) = params
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-            else {
-                return Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": {
-                        "code": -32602,
-                        "message": "tools/call requires a non-empty tool name",
-                    }
-                }));
-            };
-
-            let arguments = normalize_tool_arguments(params.get("arguments"));
-            let call_id = new_tool_call_id();
-            let (tx, rx) = oneshot::channel::<McpToolResult>();
-
-            tracing::debug!(
-                mcp_session = %session.mcp_id(),
-                call_id = %call_id,
-                tool = %name,
-                "MCP tool call intercepted; suspending until OpenAI client provides tool result"
-            );
-
-            if let Err(reason) = sessions.enqueue_tool_call(
-                session,
-                PendingToolCall {
-                    id: call_id.clone(),
-                    name,
-                    arguments,
-                    responder: tx,
-                },
-            ) {
-                return Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "content": [{"type": "text", "text": reason}],
-                        "isError": true,
-                    }
-                }));
-            }
-
-            let tool_result = match rx.await {
-                Ok(res) => res,
-                Err(_) => McpToolResult::text(
-                    "Tool execution aborted because the client session ended.",
-                    true,
-                ),
-            };
-            session.touch();
-
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "content": tool_result.content,
-                    "isError": tool_result.is_error,
-                }
-            }))
-        }
-
         "resources/list" => Some(json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -481,7 +487,35 @@ async fn dispatch_rpc(
             "result": {"roots": []},
         })),
 
-        // Includes `server/discover`: returning -32601 avoids OAuth discovery probes.
+        "tools/list" => {
+            let tools = worker
+                .active_session()
+                .map(|s| s.mcp_tools())
+                .unwrap_or_default();
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": tools,
+                }
+            }))
+        }
+
+        "tools/call" => match worker.active_session() {
+            None => Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{"type": "text", "text": "No active client session is bound to this worker."}],
+                    "isError": true,
+                }
+            })),
+            Some(session) => {
+                session.touch();
+                Some(handle_tools_call(sessions, &session, id, params).await)
+            }
+        },
+
         _ => Some(json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -493,118 +527,341 @@ async fn dispatch_rpc(
     }
 }
 
-fn json_response(status: StatusCode, session_id: &str, body: &Value) -> Response {
+fn worker_mcp_session_id(worker_id: usize) -> String {
+    format!("worker-{worker_id}")
+}
+
+fn worker_json_response(status: StatusCode, worker_id: usize, body: &Value) -> Response {
     let serialized = serde_json::to_string(body).unwrap_or_else(|_| "{}".to_string());
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    if let Ok(hv) = HeaderValue::from_str(session_id) {
+    if let Ok(hv) = HeaderValue::from_str(&worker_mcp_session_id(worker_id)) {
         headers.insert("mcp-session-id", hv);
     }
     (status, headers, serialized).into_response()
 }
 
-fn accepted_response(session_id: &str) -> Response {
+fn worker_accepted_response(worker_id: usize) -> Response {
     let mut headers = HeaderMap::new();
-    if let Ok(hv) = HeaderValue::from_str(session_id) {
+    if let Ok(hv) = HeaderValue::from_str(&worker_mcp_session_id(worker_id)) {
         headers.insert("mcp-session-id", hv);
     }
     (StatusCode::ACCEPTED, headers).into_response()
 }
 
-// ---------- Stdio-to-HTTP Bridge for Stdio-Only ACP Agents ----------
+// ---------- Worker MCP Config Generation ----------
 
-/// Bridges newline-delimited MCP JSON-RPC on stdin/stdout to `http_url` via HTTP POST.
-pub async fn run_stdio_http_bridge(http_url: &str) -> Result<()> {
-    let without_scheme = http_url
-        .strip_prefix("http://")
-        .ok_or_else(|| anyhow!("MCP bridge URL must start with http://: {http_url}"))?;
-    let (host_port, path) = match without_scheme.split_once('/') {
-        Some((hp, rest)) => (hp, format!("/{rest}")),
-        None => (without_scheme, "/".to_string()),
-    };
+#[derive(Debug, Clone)]
+pub struct WorkerMcpConfig {
+    pub effective_home: std::path::PathBuf,
+    pub config_path: std::path::PathBuf,
+}
 
-    let mut stdin = BufReader::new(tokio::io::stdin());
-    let mut stdout = tokio::io::stdout();
-    let mut line = String::new();
+#[cfg(unix)]
+fn ensure_symlink(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::symlink;
 
-    loop {
-        line.clear();
-        let n = stdin.read_line(&mut line).await?;
-        if n == 0 {
-            break;
+    if let Ok(meta) = std::fs::symlink_metadata(dst) {
+        if !meta.file_type().is_symlink() {
+            return Ok(());
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+        let target = std::fs::read_link(dst)?;
+        let resolved = if target.is_absolute() {
+            target
+        } else if let Some(parent) = dst.parent() {
+            parent.join(target)
+        } else {
+            target
+        };
+        let matches = match (std::fs::canonicalize(src), std::fs::canonicalize(&resolved)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => src == resolved,
+        };
+        if matches {
+            return Ok(());
         }
-        if let Some(resp_body) = post_http1_json(host_port, &path, trimmed).await? {
-            let body_trimmed = resp_body.trim();
-            if !body_trimmed.is_empty() {
-                stdout.write_all(body_trimmed.as_bytes()).await?;
-                stdout.write_all(b"\n").await?;
-                stdout.flush().await?;
-            }
-        }
+        std::fs::remove_file(dst)?;
     }
+
+    symlink(src, dst).with_context(|| format!("failed creating symlink: {dst:?} -> {src:?}"))?;
     Ok(())
 }
 
-async fn post_http1_json(host_port: &str, path: &str, json_body: &str) -> Result<Option<String>> {
-    let mut stream = TcpStream::connect(host_port)
-        .await
-        .with_context(|| format!("failed connecting to MCP endpoint {host_port}"))?;
-    let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{json_body}",
-        json_body.len()
-    );
-    stream.write_all(req.as_bytes()).await?;
-    stream.flush().await?;
-
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await?;
-    let text = String::from_utf8_lossy(&raw);
-    let Some((head, body)) = text.split_once("\r\n\r\n") else {
-        return Ok(None);
-    };
-    let status_line = head.lines().next().unwrap_or("");
-    if status_line.contains(" 202 ") || status_line.contains(" 204 ") {
-        return Ok(None);
+fn is_auth_or_config_file(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".db")
+        || lower.ends_with(".db-wal")
+        || lower.ends_with(".db-shm")
+        || lower.ends_with(".pb")
+        || lower.ends_with(".pbtxt")
+        || lower.ends_with(".jsonl")
+        || lower.ends_with(".log")
+        || lower.ends_with(".timestamp")
+    {
+        return false;
     }
-    let is_chunked = head.lines().any(|l| {
-        l.to_ascii_lowercase()
-            .contains("transfer-encoding: chunked")
-    });
-    let decoded = if is_chunked {
-        decode_http_chunked(body)
-    } else {
-        body.to_string()
-    };
-    if decoded.trim().is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(decoded))
+    matches!(
+        lower.as_str(),
+        "settings.json" | "keybindings.json" | "installation_id" | "mcp_oauth_tokens.json"
+    ) || lower.ends_with(".json")
+        || lower.contains("auth")
+        || lower.contains("token")
+        || lower.contains("cred")
+        || lower.contains("account")
 }
 
-fn decode_http_chunked(mut input: &str) -> String {
-    let mut out = String::new();
-    loop {
-        let Some((len_hex, rest)) = input.split_once("\r\n") else {
-            break;
-        };
-        let hex = len_hex.split(';').next().unwrap_or("").trim();
-        let Ok(len) = usize::from_str_radix(hex, 16) else {
-            break;
-        };
-        if len == 0 || rest.len() < len {
-            break;
-        }
-        out.push_str(&rest[..len]);
-        input = rest.get(len + 2..).unwrap_or("");
+/// Atomically copy `src` to `dst` if `dst` is missing, is a symlink, or differs in size/mtime.
+/// Returns `Ok(true)` if the destination file was written/updated.
+fn copy_file_if_changed(src: &std::path::Path, dst: &std::path::Path) -> Result<bool> {
+    let src_meta =
+        std::fs::metadata(src).with_context(|| format!("failed reading metadata for {src:?}"))?;
+    if !src_meta.is_file() {
+        return Ok(false);
     }
-    out
+
+    if let Ok(dst_sym_meta) = std::fs::symlink_metadata(dst) {
+        if dst_sym_meta.file_type().is_symlink() {
+            // Replace legacy symlinks so worker writes cannot mutate base_home.
+            std::fs::remove_file(dst)?;
+        } else if dst_sym_meta.is_file() {
+            let src_is_newer = match (src_meta.modified(), dst_sym_meta.modified()) {
+                (Ok(sm), Ok(dm)) => sm > dm,
+                _ => dst_sym_meta.len() != src_meta.len(),
+            };
+            if !src_is_newer {
+                return Ok(false);
+            }
+        }
+    }
+
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        dst.file_name().and_then(|n| n.to_str()).unwrap_or("acpbox"),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_path = dst
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join(tmp_name);
+
+    std::fs::copy(src, &tmp_path)
+        .with_context(|| format!("failed copying {src:?} to {tmp_path:?}"))?;
+    let _ = std::fs::set_permissions(&tmp_path, src_meta.permissions());
+    std::fs::rename(&tmp_path, dst)
+        .with_context(|| format!("failed renaming {tmp_path:?} to {dst:?}"))?;
+    Ok(true)
+}
+
+/// Copy files from `src_dir` to `dst_dir`, optionally recursing into subdirectories.
+/// Returns `Ok(true)` if at least one file was created or updated.
+fn copy_dir_files_if_changed(
+    src_dir: &std::path::Path,
+    dst_dir: &std::path::Path,
+    recursive: bool,
+    filter: Option<&dyn Fn(&str) -> bool>,
+) -> Result<bool> {
+    if !src_dir.is_dir() {
+        return Ok(false);
+    }
+    // If dst_dir is a legacy symlink pointing back into base_home, replace it with a real dir.
+    if let Ok(meta) = std::fs::symlink_metadata(dst_dir) {
+        if meta.file_type().is_symlink() {
+            std::fs::remove_file(dst_dir)?;
+        }
+    }
+    std::fs::create_dir_all(dst_dir)?;
+
+    let mut updated = false;
+    for entry in std::fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let src_path = entry.path();
+        let dst_path = dst_dir.join(&name);
+
+        let meta = match std::fs::metadata(&src_path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+
+        if meta.is_dir() {
+            if recursive && copy_dir_files_if_changed(&src_path, &dst_path, true, filter)? {
+                updated = true;
+            }
+        } else if meta.is_file() {
+            if let Some(pred) = filter {
+                if !pred(&name_str) {
+                    continue;
+                }
+            }
+            if copy_file_if_changed(&src_path, &dst_path)? {
+                updated = true;
+            }
+        }
+    }
+    Ok(updated)
+}
+
+/// Copy authentication credentials, keyrings, and CLI settings from `base_home` (the real
+/// user/add-on home where `agy acp --login` is run once) into a worker's isolated
+/// `effective_home`. Keeps mutable per-worker runtime state (MCP tool schemas, SQLite DBs,
+/// daemon sockets, logs) isolated per worker.
+///
+/// Returns `Ok(true)` if any auth or config file was newly copied or updated.
+pub fn sync_worker_auth_from_base_home(
+    base_home: &std::path::Path,
+    effective_home: &std::path::Path,
+) -> Result<bool> {
+    if base_home == effective_home {
+        return Ok(false);
+    }
+
+    let gemini_dir = effective_home.join(".gemini");
+    let config_dir = gemini_dir.join("config");
+    std::fs::create_dir_all(effective_home)?;
+    std::fs::create_dir_all(&config_dir)?;
+
+    let mut updated = false;
+
+    // 1. Top-level files in `$base_home/.gemini/` (oauth_creds.json, google_accounts.json,
+    //    settings.json, state.json, installation_id, trustedFolders.json, etc.).
+    let base_gemini = base_home.join(".gemini");
+    if copy_dir_files_if_changed(&base_gemini, &gemini_dir, false, None)? {
+        updated = true;
+    }
+
+    // 2. `$base_home/.gemini/config/` (everything except worker-specific `mcp_config.json`).
+    let base_gemini_config = base_gemini.join("config");
+    let skip_mcp_cfg = |name: &str| name != "mcp_config.json";
+    if copy_dir_files_if_changed(&base_gemini_config, &config_dir, false, Some(&skip_mcp_cfg))? {
+        updated = true;
+    }
+    #[cfg(unix)]
+    if base_gemini_config.is_dir() {
+        for entry in std::fs::read_dir(&base_gemini_config)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                ensure_symlink(&path, &config_dir.join(entry.file_name()))?;
+            }
+        }
+    }
+
+    // 3. Antigravity app directories: isolate mutable runtime state per worker, copy
+    //    settings and any auth/token/credential files from base_home.
+    let auth_filter = |name: &str| is_auth_or_config_file(name);
+    for app_subdir in ["antigravity-cli", "antigravity", "antigravity-acp"] {
+        let src_app = base_gemini.join(app_subdir);
+        if src_app.is_dir() {
+            let dst_app = gemini_dir.join(app_subdir);
+            if copy_dir_files_if_changed(&src_app, &dst_app, false, Some(&auth_filter))? {
+                updated = true;
+            }
+            #[cfg(unix)]
+            for shared_ro in ["builtin", "bin", "skills"] {
+                let ro_src = src_app.join(shared_ro);
+                if ro_src.is_dir() {
+                    ensure_symlink(&ro_src, &dst_app.join(shared_ro))?;
+                }
+            }
+        }
+    }
+
+    // 4. Headless GNOME Keyring files (`~/.local/share/keyrings`) and gcloud ADC (`~/.config/gcloud`).
+    let base_keyrings = base_home.join(".local").join("share").join("keyrings");
+    if base_keyrings.is_dir() {
+        let dst_keyrings = effective_home.join(".local").join("share").join("keyrings");
+        if copy_dir_files_if_changed(&base_keyrings, &dst_keyrings, true, None)? {
+            updated = true;
+        }
+    }
+    let base_gcloud = base_home.join(".config").join("gcloud");
+    if base_gcloud.is_dir() {
+        let dst_gcloud = effective_home.join(".config").join("gcloud");
+        if copy_dir_files_if_changed(&base_gcloud, &dst_gcloud, true, None)? {
+            updated = true;
+        }
+    }
+
+    // 5. On macOS, symlink ~/Library/Keychains so Security.framework sees the user's login keychain.
+    #[cfg(target_os = "macos")]
+    {
+        let base_keychains = base_home.join("Library").join("Keychains");
+        if base_keychains.is_dir() {
+            let dst_lib = effective_home.join("Library");
+            std::fs::create_dir_all(&dst_lib)?;
+            ensure_symlink(&base_keychains, &dst_lib.join("Keychains"))?;
+        }
+    }
+
+    Ok(updated)
+}
+
+pub fn write_worker_mcp_config(
+    worker_id: usize,
+    _total_workers: usize,
+    base_home: &std::path::Path,
+    server_name: &str,
+    mcp_url: &str,
+    timeout_secs: i64,
+) -> anyhow::Result<WorkerMcpConfig> {
+    // Always isolate each worker under `.acpbox-workers/worker-{id}` so dynamic
+    // scaling from 1 -> N workers never collides with `base_home/.gemini/config/mcp_config.json`.
+    let effective_home = base_home
+        .join(".acpbox-workers")
+        .join(format!("worker-{worker_id}"));
+
+    let config_dir = effective_home.join(".gemini").join("config");
+    let _ = sync_worker_auth_from_base_home(base_home, &effective_home)?;
+
+    // Read existing user config from the BASE home (not the worker's effective home) to preserve
+    // user-defined servers across workers.
+    let base_config_path = base_home
+        .join(".gemini")
+        .join("config")
+        .join("mcp_config.json");
+    let mut root: Value = match std::fs::read_to_string(&base_config_path) {
+        Ok(raw) => serde_json::from_str::<Value>(&raw)
+            .ok()
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| json!({})),
+        Err(_) => json!({}),
+    };
+
+    if !root
+        .get("mcpServers")
+        .map(|v| v.is_object())
+        .unwrap_or(false)
+    {
+        root["mcpServers"] = json!({});
+    }
+    let mcp_servers = root["mcpServers"]
+        .as_object_mut()
+        .expect("mcpServers is an object after normalization");
+    mcp_servers.insert(
+        server_name.to_string(),
+        json!({
+            "url": mcp_url,
+            "timeoutSeconds": timeout_secs,
+        }),
+    );
+
+    std::fs::create_dir_all(&config_dir)?;
+    let config_path = config_dir.join("mcp_config.json");
+    let serialized = serde_json::to_string_pretty(&root)?;
+    std::fs::write(&config_path, serialized)?;
+
+    Ok(WorkerMcpConfig {
+        effective_home,
+        config_path,
+    })
 }
 
 #[cfg(test)]
@@ -673,5 +930,128 @@ mod tests {
             res.content,
             vec![json!({"type": "text", "text": "file1.rs\nfile2.rs"})]
         );
+    }
+
+    #[test]
+    fn copies_and_syncs_auth_from_base_home_without_sharing_runtime_dbs() {
+        let tmp = std::env::temp_dir().join(format!(
+            "acpbox-auth-sync-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let base_home = tmp.join("home");
+        std::fs::create_dir_all(base_home.join(".gemini/antigravity-cli")).unwrap();
+        std::fs::create_dir_all(base_home.join(".gemini/antigravity")).unwrap();
+        std::fs::create_dir_all(base_home.join(".local/share/keyrings")).unwrap();
+        std::fs::create_dir_all(base_home.join(".config/gcloud")).unwrap();
+
+        std::fs::write(
+            base_home.join(".gemini/oauth_creds.json"),
+            r#"{"token":"initial"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            base_home.join(".gemini/antigravity-cli/settings.json"),
+            r#"{"modelProvider":"antigravity"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            base_home.join(".gemini/antigravity-cli/conversation_summaries.db"),
+            "sqlite-bytes",
+        )
+        .unwrap();
+        std::fs::write(
+            base_home.join(".gemini/antigravity/mcp_oauth_tokens.json"),
+            r#"{"srv":"tok"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            base_home.join(".local/share/keyrings/login.keyring"),
+            "keyring-data",
+        )
+        .unwrap();
+        std::fs::write(
+            base_home.join(".config/gcloud/application_default_credentials.json"),
+            r#"{"type":"authorized_user"}"#,
+        )
+        .unwrap();
+
+        let cfg = write_worker_mcp_config(
+            0,
+            2,
+            &base_home,
+            MCP_SERVER_NAME,
+            "http://127.0.0.1:8080/mcp/worker/0",
+            1800,
+        )
+        .unwrap();
+
+        // Auth & settings files are copied as real files (not symlinks).
+        let worker_oauth = cfg.effective_home.join(".gemini/oauth_creds.json");
+        assert!(!std::fs::symlink_metadata(&worker_oauth)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&worker_oauth).unwrap(),
+            r#"{"token":"initial"}"#
+        );
+        assert_eq!(
+            std::fs::read_to_string(
+                cfg.effective_home
+                    .join(".gemini/antigravity-cli/settings.json")
+            )
+            .unwrap(),
+            r#"{"modelProvider":"antigravity"}"#
+        );
+        assert_eq!(
+            std::fs::read_to_string(
+                cfg.effective_home
+                    .join(".gemini/antigravity/mcp_oauth_tokens.json")
+            )
+            .unwrap(),
+            r#"{"srv":"tok"}"#
+        );
+        assert_eq!(
+            std::fs::read_to_string(
+                cfg.effective_home
+                    .join(".local/share/keyrings/login.keyring")
+            )
+            .unwrap(),
+            "keyring-data"
+        );
+        assert_eq!(
+            std::fs::read_to_string(
+                cfg.effective_home
+                    .join(".config/gcloud/application_default_credentials.json")
+            )
+            .unwrap(),
+            r#"{"type":"authorized_user"}"#
+        );
+
+        // Mutable runtime DBs are NOT copied/shared.
+        assert!(!cfg
+            .effective_home
+            .join(".gemini/antigravity-cli/conversation_summaries.db")
+            .exists());
+
+        // Second sync with no changes reports false.
+        assert!(!sync_worker_auth_from_base_home(&base_home, &cfg.effective_home).unwrap());
+
+        // Simulate post-boot login adding a new auth file in base_home.
+        std::fs::write(
+            base_home.join(".gemini/google_accounts.json"),
+            r#"{"active":"user@example.com"}"#,
+        )
+        .unwrap();
+        assert!(sync_worker_auth_from_base_home(&base_home, &cfg.effective_home).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(cfg.effective_home.join(".gemini/google_accounts.json"))
+                .unwrap(),
+            r#"{"active":"user@example.com"}"#
+        );
+        // Worker mcp_config.json stays intact.
+        assert!(cfg.config_path.is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

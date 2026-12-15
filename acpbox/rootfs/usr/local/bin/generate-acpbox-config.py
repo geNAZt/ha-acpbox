@@ -141,9 +141,23 @@ def generate_config(data_dir: Path, options_path: Path) -> Path:
     except (TypeError, ValueError):
         workers = 1
 
+    max_workers_raw = options.get("max_workers", 8)
+    try:
+        max_workers = max(workers, int(max_workers_raw))
+    except (TypeError, ValueError):
+        max_workers = max(workers, 8)
+
     acp_stderr = str(options.get("acp_stderr") or "inherit").strip().lower()
     if acp_stderr not in {"inherit", "pipe", "devnull"}:
         acp_stderr = "inherit"
+
+    mcp_timeout_raw = options.get("mcp_timeout_secs", 1800)
+    try:
+        mcp_timeout_secs = int(mcp_timeout_raw)
+    except (TypeError, ValueError):
+        mcp_timeout_secs = 1800
+    if mcp_timeout_secs == 0:
+        mcp_timeout_secs = 1800
 
     acpbox_config = {
         "acp": {
@@ -156,7 +170,9 @@ def generate_config(data_dir: Path, options_path: Path) -> Path:
             "host": "0.0.0.0",
             "port": 8080,
             "workers": workers,
+            "max_workers": max_workers,
             "threads": 1,
+            "mcp_timeout_secs": mcp_timeout_secs,
         },
     }
 
