@@ -21,9 +21,19 @@ use crate::prompt::{
     build_delta_acp_blocks, build_initial_acp_blocks, fingerprint_assistant_reply,
     fingerprint_messages, NormalizedMessage,
 };
+use crate::session_store::{ArchivedSessionMeta, SessionStore};
 
 const PARALLEL_TOOL_COALESCE_WINDOW: Duration = Duration::from_millis(25);
 const PARALLEL_TOOL_COALESCE_MAX: Duration = Duration::from_millis(150);
+
+fn resolve_base_home(acp_config: &AcpConfig) -> PathBuf {
+    acp_config
+        .env
+        .get("HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
 
 fn now_millis() -> u64 {
     SystemTime::now()
@@ -100,12 +110,7 @@ impl Worker {
     }
 
     fn base_home(&self) -> PathBuf {
-        self.acp_config
-            .env
-            .get("HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("."))
+        resolve_base_home(&self.acp_config)
     }
 
     fn effective_home(&self) -> PathBuf {
@@ -513,6 +518,7 @@ pub struct SessionManager {
     session_ttl: Duration,
     turn_timeout: Duration,
     max_sessions: usize,
+    session_store: Arc<SessionStore>,
 }
 
 impl SessionManager {
@@ -527,6 +533,9 @@ impl SessionManager {
             .first()
             .map(|w| w.acp_config.clone())
             .unwrap_or_default();
+        let session_store = Arc::new(SessionStore::open(
+            resolve_base_home(&acp_config).join(".acpbox-sessions"),
+        ));
         let mcp_timeout_secs = workers.first().map(|w| w.mcp_timeout_secs).unwrap_or(1800);
         let mut map = BTreeMap::new();
         for w in workers.iter() {
@@ -547,6 +556,7 @@ impl SessionManager {
             session_ttl,
             turn_timeout,
             max_sessions: max_sessions.max(1),
+            session_store,
         });
         Self::spawn_reaper(&mgr);
         mgr
@@ -555,6 +565,9 @@ impl SessionManager {
     pub fn new_unstarted(config: &crate::config::Config) -> Arc<Self> {
         let min_workers = config.gateway.workers.max(1);
         let max_workers = config.gateway.max_workers.max(min_workers);
+        let session_store = Arc::new(SessionStore::open(
+            resolve_base_home(&config.acp).join(".acpbox-sessions"),
+        ));
         let mut map = BTreeMap::new();
         for i in 0..min_workers {
             map.insert(
@@ -582,6 +595,7 @@ impl SessionManager {
             session_ttl: Duration::from_secs(config.gateway.session_ttl_secs),
             turn_timeout: Duration::from_secs(config.gateway.turn_timeout_secs),
             max_sessions: config.gateway.max_sessions.max(1),
+            session_store,
         });
         Self::spawn_reaper(&mgr);
         mgr
@@ -627,6 +641,10 @@ impl SessionManager {
 
     pub fn session_ttl(&self) -> Duration {
         self.session_ttl
+    }
+
+    pub fn session_store(&self) -> &Arc<SessionStore> {
+        &self.session_store
     }
 
     pub fn get_session(&self, mcp_id: &str) -> Option<Arc<SessionState>> {
@@ -776,6 +794,14 @@ impl SessionManager {
         // 2. Check if an idle existing session matches the committed prefix and MCP tool definitions.
         if let Some(prepared) = self
             .try_continue_idle_session(&input, &incoming_fingerprints)
+            .await?
+        {
+            return Ok(prepared);
+        }
+
+        // 2b. Try restoring a previously archived matching conversation from disk.
+        if let Some(prepared) = self
+            .try_restore_archived_session(&input, &incoming_fingerprints)
             .await?
         {
             return Ok(prepared);
@@ -996,6 +1022,166 @@ impl SessionManager {
         Ok(None)
     }
 
+    /// Attempt to restore a previously archived conversation from disk when no live idle
+    /// session matched and an explicit key did not diverge it. Returns `Ok(None)` when there
+    /// is nothing restorable; caller should fall through to fresh-session creation.
+    async fn try_restore_archived_session(
+        self: &Arc<Self>,
+        input: &TurnInput<'_>,
+        incoming_fingerprints: &[String],
+    ) -> Result<Option<PreparedTurn>, ApiError> {
+        if self.session_ttl.is_zero() {
+            return Ok(None);
+        }
+
+        let Some(meta) = self.session_store.find_and_claim(
+            input.session_key.as_deref(),
+            &input.mcp_tools,
+            incoming_fingerprints,
+        ) else {
+            return Ok(None);
+        };
+
+        let committed_len = meta.committed_fingerprints.len();
+        let with_mcp_tools = !input.mcp_tools.is_empty();
+        let delta_blocks = build_delta_acp_blocks(
+            &input.messages[committed_len..],
+            with_mcp_tools,
+            input.tool_choice,
+            input.parallel_tool_calls,
+        );
+        if delta_blocks.is_empty() {
+            self.session_store.restore_claim(meta);
+            return Ok(None);
+        }
+
+        self.enforce_capacity().await;
+
+        let worker = self.pick_or_spawn_worker().await?;
+        worker.sync_auth_if_idle().await;
+        let agent = worker
+            .ensure_agent()
+            .await
+            .map_err(|e| ApiError::server_error(format!("failed to start ACP worker: {e}")))?;
+
+        if !agent.capabilities().session_resume && !agent.capabilities().session_load {
+            self.session_store.restore_claim(meta);
+            return Ok(None);
+        }
+
+        // Materialize archived agy files into the worker's isolated home before resume/load.
+        let store = Arc::clone(&self.session_store);
+        let meta_sid = meta.acp_session_id.clone();
+        let worker_home = worker.effective_home();
+        match tokio::task::spawn_blocking(move || {
+            store.materialize_to_worker_sync(&meta_sid, &worker_home)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "failed to materialize archived session into worker home");
+                self.session_store.delete_from_disk(&meta.acp_session_id);
+                return Ok(None);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "archive materialization task failed");
+                self.session_store.delete_from_disk(&meta.acp_session_id);
+                return Ok(None);
+            }
+        }
+
+        // Build the live SessionState + turn from the archive metadata.
+        let mcp_id = uuid::Uuid::new_v4().simple().to_string();
+        let (dummy_tx, dummy_rx) = mpsc::unbounded_channel();
+        drop(dummy_tx);
+
+        let session = Arc::new(SessionState {
+            mcp_id: mcp_id.clone(),
+            session_key: meta.session_key.clone(),
+            worker: Arc::clone(&worker),
+            agent: Arc::clone(&agent),
+            acp_session_id: StdRwLock::new(String::new()),
+            acp_meta: StdRwLock::new(SessionMeta::default()),
+            tools: StdRwLock::new(input.mcp_tools.clone()),
+            event_tx: StdMutex::new(None),
+            last_active_ms: AtomicU64::new(now_millis()),
+            closed: AtomicBool::new(false),
+            turn: Arc::new(AsyncMutex::new(SessionTurnState {
+                current_model: meta.current_model.clone(),
+                prompt_active: false,
+                prompt_task: None,
+                event_rx: dummy_rx,
+                inflight_calls: HashMap::new(),
+                committed_fingerprints: meta.committed_fingerprints.clone(),
+                last_usage: Usage::default(),
+            })),
+        });
+
+        worker.active_sessions.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut map) = self.sessions.write() {
+            map.insert(mcp_id.clone(), Arc::clone(&session));
+        }
+
+        let mut turn = Arc::clone(&session.turn).lock_owned().await;
+
+        if with_mcp_tools {
+            worker.acquire_turn_slot(&session).await;
+        }
+
+        let (sid, acp_meta, _raw) = match agent
+            .session_restore(&meta.acp_session_id, Vec::new(), self.turn_timeout)
+            .await
+        {
+            Ok(res) => res,
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to restore archived session");
+                drop(turn);
+                self.close_and_remove_session_with_archive(&mcp_id, false, false)
+                    .await;
+                self.session_store.delete_from_disk(&meta.acp_session_id);
+                return Ok(None);
+            }
+        };
+
+        if let Ok(mut w) = session.acp_session_id.write() {
+            *w = sid.clone();
+        }
+        if let Ok(mut w) = session.acp_meta.write() {
+            *w = acp_meta.clone();
+        }
+        worker.remember_meta(&acp_meta).await;
+
+        // Archive is now live; remove it from disk so it does not resurrect later.
+        self.session_store.delete_from_disk(&meta.acp_session_id);
+
+        // Switch model if the caller asked for something different.
+        if !input.model.is_empty() && input.model != turn.current_model {
+            let meta2 = session
+                .acp_meta
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            agent
+                .select_model(&sid, &meta2, input.model, Duration::from_secs(15))
+                .await;
+            turn.current_model = input.model.to_string();
+        }
+
+        spawn_prompt_on_session(&session, &mut turn, delta_blocks);
+
+        let guard = ActiveStepGuard::new(Arc::clone(self), mcp_id);
+        Ok(Some(PreparedTurn {
+            sessions: Arc::clone(self),
+            session,
+            turn,
+            incoming_fingerprints: incoming_fingerprints.to_vec(),
+            trailing_followup: None,
+            step_timeout: self.turn_timeout,
+            guard,
+        }))
+    }
+
     async fn start_fresh_session(
         self: &Arc<Self>,
         input: TurnInput<'_>,
@@ -1107,6 +1293,7 @@ impl SessionManager {
         for id in matching_ids {
             self.close_and_remove_session(&id, true).await;
         }
+        self.session_store.remove_by_session_key(key);
     }
 
     async fn enforce_capacity(&self) {
@@ -1131,11 +1318,21 @@ impl SessionManager {
             }
         };
         if let Some(id) = victim_id {
-            self.close_and_remove_session(&id, true).await;
+            self.close_and_remove_session_with_archive(&id, true, true).await;
         }
     }
 
     pub async fn close_and_remove_session(&self, mcp_id: &str, cancel_prompt: bool) {
+        self.close_and_remove_session_with_archive(mcp_id, cancel_prompt, false)
+            .await;
+    }
+
+    pub async fn close_and_remove_session_with_archive(
+        &self,
+        mcp_id: &str,
+        cancel_prompt: bool,
+        archive: bool,
+    ) {
         let removed = self
             .sessions
             .write()
@@ -1146,6 +1343,30 @@ impl SessionManager {
         };
         if session.closed.swap(true, Ordering::SeqCst) {
             return;
+        }
+
+        // Snapshot metadata for archival while the session is still intact (only when idle and TTL configured).
+        let mut archive_meta: Option<ArchivedSessionMeta> = None;
+        let acp_sid_for_archive = session.acp_session_id();
+        if archive && !self.session_ttl.is_zero() && !acp_sid_for_archive.is_empty() {
+            if let Ok(turn) = session.turn.try_lock() {
+                let idle = !turn.prompt_active
+                    && turn.inflight_calls.is_empty()
+                    && !turn.committed_fingerprints.is_empty();
+                if idle {
+                    let tools = session.tools.read().map(|g| g.clone()).unwrap_or_default();
+                    archive_meta = Some(ArchivedSessionMeta {
+                        acp_session_id: acp_sid_for_archive,
+                        session_key: session.session_key.clone(),
+                        tools,
+                        committed_fingerprints: turn.committed_fingerprints.clone(),
+                        current_model: turn.current_model.clone(),
+                        cwd: self.acp_config.workspace.clone(),
+                        last_active_ms: session.last_active_ms(),
+                        archived_at_ms: now_millis(),
+                    });
+                }
+            }
         }
 
         session
@@ -1178,6 +1399,16 @@ impl SessionManager {
             session.agent.session_close(&acp_sid).await;
         }
 
+        if let Some(meta) = archive_meta {
+            let store = Arc::clone(&self.session_store);
+            let worker_home = session.worker.effective_home();
+            match tokio::task::spawn_blocking(move || store.archive_sync(meta, &worker_home)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!(error=%e, "failed to archive session"),
+                Err(e) => tracing::warn!(error=%e, "archive task failed"),
+            }
+        }
+
         session.worker.release_turn_slot(&session.mcp_id).await;
     }
 
@@ -1188,7 +1419,7 @@ impl SessionManager {
             .map(|m| m.keys().cloned().collect())
             .unwrap_or_default();
         for id in ids {
-            self.close_and_remove_session(&id, true).await;
+            self.close_and_remove_session_with_archive(&id, true, true).await;
         }
         for w in self.workers() {
             w.stop().await;
@@ -1227,7 +1458,23 @@ impl SessionManager {
                     .unwrap_or_default();
                 for id in expired {
                     tracing::debug!(mcp_session = %id, "reaping expired session");
-                    mgr.close_and_remove_session(&id, true).await;
+                    mgr.close_and_remove_session_with_archive(&id, true, true).await;
+                }
+
+                // Prune archives older than a week or beyond capacity (best effort).
+                let store = Arc::clone(&mgr.session_store);
+                let max_entries = mgr.max_sessions.max(16) * 16;
+                match tokio::task::spawn_blocking(move || {
+                    store.prune_expired(Duration::from_secs(7 * 24 * 3600), max_entries)
+                })
+                .await
+                {
+                    Ok(removed) => {
+                        if removed > 0 {
+                            tracing::info!(removed, "pruned archived sessions");
+                        }
+                    }
+                    Err(e) => tracing::warn!(error=%e, "failed to prune archived sessions"),
                 }
 
                 // Reap dynamically scaled-up workers once they have no active sessions and
@@ -1514,6 +1761,29 @@ impl PreparedTurn {
             let mut committed = self.incoming_fingerprints.clone();
             committed.push(fingerprint_assistant_reply(reply_text, &[]));
             self.turn.committed_fingerprints = committed;
+
+            let acp_sid = self.session.acp_session_id();
+            if !acp_sid.is_empty() {
+                let meta = ArchivedSessionMeta {
+                    acp_session_id: acp_sid,
+                    session_key: self.session.session_key.clone(),
+                    tools: self.session.tools.read().map(|g| g.clone()).unwrap_or_default(),
+                    committed_fingerprints: self.turn.committed_fingerprints.clone(),
+                    current_model: self.turn.current_model.clone(),
+                    cwd: self.sessions.acp_config.workspace.clone(),
+                    last_active_ms: self.session.last_active_ms(),
+                    archived_at_ms: now_millis(),
+                };
+                let store = Arc::clone(&self.sessions.session_store);
+                let worker_home = self.session.worker.effective_home();
+                tokio::spawn(async move {
+                    match tokio::task::spawn_blocking(move || store.archive_sync(meta, &worker_home)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => tracing::warn!(error=%e, "failed to archive session"),
+                        Err(e) => tracing::warn!(error=%e, "archive task failed"),
+                    }
+                });
+            }
         }
     }
 

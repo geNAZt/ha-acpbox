@@ -18,6 +18,8 @@ use crate::config::AcpConfig;
 pub struct AgentCapabilities {
     pub mcp_http: bool,
     pub session_close: bool,
+    pub session_load: bool,
+    pub session_resume: bool,
 }
 
 impl AgentCapabilities {
@@ -29,14 +31,27 @@ impl AgentCapabilities {
             .and_then(|m| m.get("http"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let session_close = caps
+        let session_caps = caps
             .get("sessionCapabilities")
-            .or_else(|| caps.get("session_capabilities"))
+            .or_else(|| caps.get("session_capabilities"));
+        let session_close = session_caps
             .and_then(|s| s.get("close"))
             .is_some();
+        let session_load = caps
+            .get("loadSession")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || caps
+                .get("load_session")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            || session_caps.and_then(|sc| sc.get("load")).is_some();
+        let session_resume = session_caps.and_then(|sc| sc.get("resume")).is_some();
         Self {
             mcp_http,
             session_close,
+            session_load,
+            session_resume,
         }
     }
 }
@@ -276,9 +291,11 @@ impl AcpAgent {
             .context("ACP initialize handshake failed")?;
 
         agent.capabilities = AgentCapabilities::from_init_result(&init_result);
-        tracing::debug!(
+        tracing::info!(
             mcp_http = agent.capabilities.mcp_http,
             session_close = agent.capabilities.session_close,
+            session_load = agent.capabilities.session_load,
+            session_resume = agent.capabilities.session_resume,
             "ACP agent initialized"
         );
 
@@ -328,6 +345,72 @@ impl AcpAgent {
         }
         let meta = SessionMeta::from_new_result(&result);
         Ok((sid, meta, result))
+    }
+
+    pub async fn session_resume(
+        &self,
+        session_id: &str,
+        mcp_servers: Vec<Value>,
+        timeout: Duration,
+    ) -> Result<(String, SessionMeta, Value)> {
+        let params = json!({
+            "sessionId": session_id,
+            "cwd": self.workspace.to_string_lossy(),
+            "mcpServers": mcp_servers,
+        });
+        let result = self.request("session/resume", params, timeout).await?;
+        let sid = result
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let sid = if sid.is_empty() { session_id.to_string() } else { sid };
+        let meta = SessionMeta::from_new_result(&result);
+        Ok((sid, meta, result))
+    }
+
+    pub async fn session_load(
+        &self,
+        session_id: &str,
+        mcp_servers: Vec<Value>,
+        timeout: Duration,
+    ) -> Result<(String, SessionMeta, Value)> {
+        let params = json!({
+            "sessionId": session_id,
+            "cwd": self.workspace.to_string_lossy(),
+            "mcpServers": mcp_servers,
+        });
+        let result = self.request("session/load", params, timeout).await?;
+        let sid = result
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let sid = if sid.is_empty() { session_id.to_string() } else { sid };
+        let meta = SessionMeta::from_new_result(&result);
+        Ok((sid, meta, result))
+    }
+
+    pub async fn session_restore(
+        &self,
+        session_id: &str,
+        mcp_servers: Vec<Value>,
+        timeout: Duration,
+    ) -> Result<(String, SessionMeta, Value)> {
+        let mut resume_failed = false;
+        if self.capabilities.session_resume {
+            match self.session_resume(session_id, mcp_servers.clone(), timeout).await {
+                Ok(out) => return Ok(out),
+                Err(_) => resume_failed = true,
+            }
+        }
+        if self.capabilities.session_load && (resume_failed || !self.capabilities.session_resume) {
+            if resume_failed {
+                tracing::warn!("session/resume failed; falling back to session/load");
+            }
+            return self.session_load(session_id, mcp_servers, timeout).await;
+        }
+        Err(anyhow!("ACP agent does not support session/resume or session/load"))
     }
 
     /// Switch the session's model or mode using the appropriate ACP method
@@ -722,12 +805,31 @@ mod tests {
         let init = json!({
             "agentCapabilities": {
                 "mcpCapabilities": {"http": true},
-                "sessionCapabilities": {"close": {}},
+                "loadSession": true,
+                "sessionCapabilities": {"close": {}, "resume": {}, "load": {}},
             }
         });
         let caps = AgentCapabilities::from_init_result(&init);
         assert!(caps.mcp_http);
         assert!(caps.session_close);
+        assert!(caps.session_load);
+        assert!(caps.session_resume);
+
+        // snake_case aliases + boolean loadSession/load_session forms
+        let init_snake = json!({
+            "agentCapabilities": {
+                "load_session": true,
+                "session_capabilities": {"resume": {}},
+            }
+        });
+        let caps2 = AgentCapabilities::from_init_result(&init_snake);
+        assert!(caps2.session_load);
+        assert!(caps2.session_resume);
+
+        let init_empty = json!({"agentCapabilities": {}});
+        let caps3 = AgentCapabilities::from_init_result(&init_empty);
+        assert!(!caps3.session_load);
+        assert!(!caps3.session_resume);
 
         let new_res = json!({
             "sessionId": "abc",
