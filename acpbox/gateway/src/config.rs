@@ -63,6 +63,12 @@ pub struct GatewayConfig {
     pub mcp_timeout_secs: i64,
     #[serde(default = "default_max_sessions")]
     pub max_sessions: usize,
+    #[serde(default = "default_auto_update")]
+    pub auto_update: bool,
+    #[serde(default = "default_auto_update_interval_secs")]
+    pub auto_update_interval_secs: u64,
+    #[serde(default)]
+    pub auto_update_command: Vec<String>,
 }
 
 fn default_host() -> String {
@@ -92,6 +98,12 @@ fn default_mcp_timeout_secs() -> i64 {
 fn default_max_sessions() -> usize {
     256
 }
+fn default_auto_update() -> bool {
+    true
+}
+fn default_auto_update_interval_secs() -> u64 {
+    3600
+}
 
 impl Default for GatewayConfig {
     fn default() -> Self {
@@ -105,6 +117,9 @@ impl Default for GatewayConfig {
             turn_timeout_secs: default_turn_timeout_secs(),
             mcp_timeout_secs: default_mcp_timeout_secs(),
             max_sessions: default_max_sessions(),
+            auto_update: default_auto_update(),
+            auto_update_interval_secs: default_auto_update_interval_secs(),
+            auto_update_command: Vec::new(),
         }
     }
 }
@@ -238,6 +253,17 @@ impl Config {
                 .parse()
                 .context("ACPBOX_MAX_SESSIONS must be an integer")?;
         }
+        if let Some(v) = env_first(&["ACPBOX_AUTO_UPDATE"]) {
+            gw.auto_update = parse_bool(&v);
+        }
+        if let Some(v) = env_first(&["ACPBOX_AUTO_UPDATE_INTERVAL_SECS"]) {
+            gw.auto_update_interval_secs = v
+                .parse()
+                .context("ACPBOX_AUTO_UPDATE_INTERVAL_SECS must be an integer")?;
+        }
+        if let Some(v) = env_first(&["ACPBOX_AUTO_UPDATE_COMMAND"]) {
+            gw.auto_update_command = parse_list(&v)?;
+        }
 
         if gw.workers < 1 {
             gw.workers = 1;
@@ -263,4 +289,50 @@ impl Config {
 struct ConfigFile {
     acp: Option<AcpConfig>,
     gateway: Option<GatewayConfig>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_yaml_and_env_parsing() {
+        // Defaults
+        let cfg = GatewayConfig::default();
+        assert!(cfg.auto_update);
+        assert_eq!(cfg.auto_update_interval_secs, 3600);
+        assert!(cfg.auto_update_command.is_empty());
+
+        // YAML parsing (full config shape via ConfigFile)
+        let text = "gateway:\n  auto_update: false\n  auto_update_interval_secs: 120\n  auto_update_command: [\"agy\", \"update\", \"--force\"]\n";
+        let file: ConfigFile = serde_yaml::from_str(text).unwrap();
+        let gw = file.gateway.unwrap_or_default();
+        assert!(!gw.auto_update);
+        assert_eq!(gw.auto_update_interval_secs, 120);
+        assert_eq!(gw.auto_update_command, vec!["agy", "update", "--force"]);
+
+        // Environment overrides
+        env::remove_var("ACPBOX_CONFIG_PATH");
+        env::remove_var("CONFIG_PATH");
+        env::set_var("ACPBOX_AUTO_UPDATE", "yes");
+        env::set_var("ACPBOX_AUTO_UPDATE_INTERVAL_SECS", "60");
+        env::set_var("ACPBOX_AUTO_UPDATE_COMMAND", "agy,update");
+        let cfg = Config::load().unwrap();
+        assert!(cfg.gateway.auto_update);
+        assert_eq!(cfg.gateway.auto_update_interval_secs, 60);
+        assert_eq!(cfg.gateway.auto_update_command, vec!["agy", "update"]);
+
+        // Explicit false and JSON array command via env
+        env::set_var("ACPBOX_AUTO_UPDATE", "off");
+        env::set_var("ACPBOX_AUTO_UPDATE_INTERVAL_SECS", "0");
+        env::set_var("ACPBOX_AUTO_UPDATE_COMMAND", "[\"agy\", \"update\"]");
+        let cfg = Config::load().unwrap();
+        assert!(!cfg.gateway.auto_update);
+        assert_eq!(cfg.gateway.auto_update_interval_secs, 0);
+        assert_eq!(cfg.gateway.auto_update_command, vec!["agy", "update"]);
+
+        env::remove_var("ACPBOX_AUTO_UPDATE");
+        env::remove_var("ACPBOX_AUTO_UPDATE_INTERVAL_SECS");
+        env::remove_var("ACPBOX_AUTO_UPDATE_COMMAND");
+    }
 }

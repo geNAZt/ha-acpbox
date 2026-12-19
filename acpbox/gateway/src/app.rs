@@ -391,7 +391,7 @@ async fn stream_chat_completion(
 
         match next_ev {
             PromptEvent::Usage(u) => {
-                prepared.turn.last_usage = u;
+                prepared.turn.last_usage.merge(u);
             }
             PromptEvent::Finished(Err(err_msg)) => {
                 prepared.finish_prompt_cleanup(None).await;
@@ -523,7 +523,7 @@ async fn stream_chat_completion(
                     }
                 }
                 Ok(Some(PromptEvent::Usage(u))) => {
-                    prepared.turn.last_usage = u;
+                    prepared.turn.last_usage.merge(u);
                 }
                 Ok(Some(PromptEvent::ToolCall(first_call))) => {
                     let mut extra_text = String::new();

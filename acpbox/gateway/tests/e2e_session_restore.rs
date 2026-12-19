@@ -210,6 +210,9 @@ async fn start_gateway(home: &PathBuf, mock_no_resume: bool) -> TestGateway {
             turn_timeout_secs: 15,
             mcp_timeout_secs: 1800,
             max_sessions: 32,
+            auto_update: false,
+            auto_update_interval_secs: 3600,
+            auto_update_command: Vec::new(),
         },
     };
 

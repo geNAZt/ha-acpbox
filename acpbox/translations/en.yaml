@@ -68,3 +68,11 @@ configuration:
     name: MCP tool timeout (seconds)
     description: >-
       Timeout in seconds for MCP tools invoked through the gateway. Default is 1800 (30 minutes); set -1 to disable the timeout. A value of 0 falls back to the default.
+  auto_update:
+    name: Auto update
+    description: >-
+      Automatically update AGY when no session is active.
+  auto_update_interval_secs:
+    name: Auto update interval (seconds)
+    description: >-
+      Check interval in seconds between automatic updates. Set to 0 to disable auto updates.

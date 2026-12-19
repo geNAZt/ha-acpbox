@@ -65,11 +65,37 @@ pub struct ResponseRequest {
 
 // ---------- Responses ----------
 
-#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Usage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_used: Option<u64>,
+}
+
+impl Usage {
+    pub fn merge(&mut self, other: Usage) {
+        if other.prompt_tokens > 0 {
+            self.prompt_tokens = other.prompt_tokens;
+        }
+        if other.completion_tokens > 0 {
+            self.completion_tokens = other.completion_tokens;
+        }
+        if other.total_tokens > 0 {
+            self.total_tokens = other.total_tokens;
+        } else if self.total_tokens == 0 && (self.prompt_tokens > 0 || self.completion_tokens > 0) {
+            self.total_tokens = self.prompt_tokens.saturating_add(self.completion_tokens);
+        }
+        if other.context_size.is_some() {
+            self.context_size = other.context_size;
+        }
+        if other.context_used.is_some() {
+            self.context_used = other.context_used;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -241,11 +267,130 @@ pub fn new_response_with_id(
         output_text: text.into(),
         chat_id: chat_id.into(),
         status: "completed".into(),
-        usage: json!({
-            "input_tokens": usage.prompt_tokens,
-            "output_tokens": usage.completion_tokens,
-            "total_tokens": usage.total_tokens,
-        }),
+        usage: {
+            let mut usage_obj = json!({
+                "input_tokens": usage.prompt_tokens,
+                "output_tokens": usage.completion_tokens,
+                "total_tokens": usage.total_tokens,
+            });
+            if let Some(context_size) = usage.context_size {
+                usage_obj["context_size"] = json!(context_size);
+            }
+            if let Some(context_used) = usage.context_used {
+                usage_obj["context_used"] = json!(context_used);
+            }
+            usage_obj
+        },
         acp,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_usage_update_and_prompt_response_without_clobbering() {
+        // Simulate a token-level update (from prompt response path) merged with a context-size
+        // update (from usage_update path). Fields absent in one source must survive the merge.
+        let mut usage = Usage {
+            prompt_tokens: 10,
+            completion_tokens: 20,
+            total_tokens: 30,
+            ..Default::default()
+        };
+        usage.merge(Usage {
+            context_size: Some(128_000),
+            context_used: Some(42),
+            ..Default::default()
+        });
+        assert_eq!(usage.prompt_tokens, 10);
+        assert_eq!(usage.completion_tokens, 20);
+        assert_eq!(usage.total_tokens, 30);
+        assert_eq!(usage.context_size, Some(128_000));
+        assert_eq!(usage.context_used, Some(42));
+
+        // And the reverse order: token counts fill in after a context-only seed.
+        let mut usage2 = Usage {
+            context_size: Some(64_000),
+            context_used: Some(7),
+            ..Default::default()
+        };
+        usage2.merge(Usage {
+            prompt_tokens: 5,
+            completion_tokens: 6,
+            total_tokens: 0,
+            ..Default::default()
+        });
+        assert_eq!(usage2.prompt_tokens, 5);
+        assert_eq!(usage2.completion_tokens, 6);
+        assert_eq!(usage2.total_tokens, 11);
+        assert_eq!(usage2.context_size, Some(64_000));
+        assert_eq!(usage2.context_used, Some(7));
+    }
+
+    #[test]
+    fn response_body_includes_context_fields_when_present() {
+        let body = new_response_with_id(
+            "resp_test".into(),
+            "m",
+            "hello",
+            &[],
+            "chatcmpl-1",
+            Usage {
+                prompt_tokens: 10,
+                completion_tokens: 20,
+                total_tokens: 30,
+                context_size: Some(128_000),
+                context_used: Some(42),
+            },
+            None,
+        );
+        let v = serde_json::to_value(&body).unwrap();
+        assert_eq!(v["usage"]["input_tokens"], json!(10));
+        assert_eq!(v["usage"]["output_tokens"], json!(20));
+        assert_eq!(v["usage"]["total_tokens"], json!(30));
+        assert_eq!(v["usage"]["context_size"], json!(128_000));
+        assert_eq!(v["usage"]["context_used"], json!(42));
+    }
+
+    #[test]
+    fn response_body_omits_context_fields_when_absent() {
+        let body = new_response_with_id(
+            "resp_test".into(),
+            "m",
+            "hi",
+            &[],
+            "chatcmpl-1",
+            Usage { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3, ..Default::default() },
+            None,
+        );
+        let v = serde_json::to_value(&body).unwrap();
+        assert!(v["usage"].get("context_size").is_none());
+        assert!(v["usage"].get("context_used").is_none());
+    }
+
+    #[test]
+    fn chat_completion_serializes_usage_with_context_fields() {
+        let resp = new_chat_completion(
+            "m",
+            Some("text".into()),
+            None,
+            "stop",
+            Usage {
+                prompt_tokens: 10,
+                completion_tokens: 20,
+                total_tokens: 30,
+                context_size: Some(128_000),
+                context_used: Some(42),
+            },
+            None,
+        );
+        let v = serde_json::to_value(&resp).unwrap();
+        assert_eq!(v["usage"]["prompt_tokens"], json!(10));
+        assert_eq!(v["usage"]["completion_tokens"], json!(20));
+        assert_eq!(v["usage"]["total_tokens"], json!(30));
+        assert_eq!(v["usage"]["context_size"], json!(128_000));
+        assert_eq!(v["usage"]["context_used"], json!(42));
     }
 }

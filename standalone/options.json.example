@@ -9,5 +9,7 @@
   "acp_stderr": "inherit",
   "extra_agy_args": [],
   "extra_env": [],
-  "mcp_timeout_secs": 1800
+  "mcp_timeout_secs": 1800,
+  "auto_update": true,
+  "auto_update_interval_secs": 3600
 }

@@ -5,11 +5,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
+use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex, OwnedMutexGuard, RwLock as AsyncRwLock};
 use tokio::task::JoinHandle;
 
 use crate::acp::{AcpAgent, AcpSessionUpdate, SessionMeta};
@@ -33,6 +34,17 @@ fn resolve_base_home(acp_config: &AcpConfig) -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn truncate(text: &str, max_chars: usize) -> String {
+    if text.len() <= max_chars {
+        return text.to_string();
+    }
+    let mut end = max_chars;
+    while !text.is_char_boundary(end) && end > 0 {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
 }
 
 fn now_millis() -> u64 {
@@ -519,6 +531,11 @@ pub struct SessionManager {
     turn_timeout: Duration,
     max_sessions: usize,
     session_store: Arc<SessionStore>,
+    auto_update: bool,
+    auto_update_interval: Duration,
+    auto_update_command: Vec<String>,
+    last_auto_update_ms: AtomicU64,
+    update_gate: AsyncRwLock<()>,
 }
 
 impl SessionManager {
@@ -557,6 +574,11 @@ impl SessionManager {
             turn_timeout,
             max_sessions: max_sessions.max(1),
             session_store,
+            auto_update: false,
+            auto_update_interval: Duration::ZERO,
+            auto_update_command: Vec::new(),
+            last_auto_update_ms: AtomicU64::new(now_millis()),
+            update_gate: AsyncRwLock::new(()),
         });
         Self::spawn_reaper(&mgr);
         mgr
@@ -596,6 +618,11 @@ impl SessionManager {
             turn_timeout: Duration::from_secs(config.gateway.turn_timeout_secs),
             max_sessions: config.gateway.max_sessions.max(1),
             session_store,
+            auto_update: config.gateway.auto_update,
+            auto_update_interval: Duration::from_secs(config.gateway.auto_update_interval_secs),
+            auto_update_command: config.gateway.auto_update_command.clone(),
+            last_auto_update_ms: AtomicU64::new(now_millis()),
+            update_gate: AsyncRwLock::new(()),
         });
         Self::spawn_reaper(&mgr);
         mgr
@@ -773,6 +800,90 @@ impl SessionManager {
         Ok(fallback)
     }
 
+    pub fn has_active_sessions(&self) -> bool {
+        if !self.sessions.read().unwrap().is_empty() {
+            return true;
+        }
+        self.workers
+            .read()
+            .unwrap()
+            .values()
+            .any(|worker| {
+                worker.active_sessions.load(Ordering::Acquire) > 0
+                    || match worker.turn_owner.try_lock() {
+                        Ok(guard) => guard.is_some(),
+                        Err(_) => true,
+                    }
+            })
+    }
+
+    fn resolve_auto_update_command(&self) -> Option<Vec<String>> {
+        if !self.auto_update_command.is_empty() {
+            return Some(self.auto_update_command.clone());
+        }
+        let bin = self.acp_config.command.first()?;
+        Some(vec![bin.clone(), "update".to_string()])
+    }
+
+    pub async fn try_auto_update_if_idle(&self) -> bool {
+        if self.has_active_sessions() {
+            return false;
+        }
+        let _write_guard = match self.update_gate.try_write() {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        if self.has_active_sessions() {
+            return false;
+        }
+        let Some(cmd) = self.resolve_auto_update_command() else {
+            return false;
+        };
+        if cmd.is_empty() {
+            return false;
+        }
+        self.last_auto_update_ms.store(now_millis(), Ordering::Release);
+        let workers: Vec<Arc<Worker>> = self.workers.read().unwrap().values().cloned().collect();
+        for worker in &workers {
+            worker.stop().await;
+        }
+        let spawn_result = tokio::time::timeout(
+            Duration::from_secs(120),
+            tokio::process::Command::new(&cmd[0])
+                .args(&cmd[1..])
+                .envs(&self.acp_config.env)
+                .stdin(Stdio::null())
+                .output(),
+        )
+        .await;
+        match spawn_result {
+            Ok(Ok(out)) => {
+                if out.status.success() {
+                    tracing::info!(exit_code = ?out.status.code(), "AGY auto-update completed");
+                } else {
+                    tracing::warn!(
+                        exit_code = ?out.status.code(),
+                        stdout = %truncate(&String::from_utf8_lossy(&out.stdout), 500),
+                        stderr = %truncate(&String::from_utf8_lossy(&out.stderr), 500),
+                        "AGY auto-update failed"
+                    );
+                }
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "AGY auto-update command failed to spawn");
+            }
+            Err(_) => {
+                tracing::warn!("AGY auto-update timed out after 120s");
+            }
+        }
+        for worker in workers.iter().filter(|w| w.id < self.min_workers) {
+            if let Err(err) = worker.ensure_agent().await {
+                tracing::warn!(worker = worker.id, error = %err, "failed to restart ACP agent after auto-update");
+            }
+        }
+        true
+    }
+
     /// Acquire or create the appropriate `SessionState` for an incoming OpenAI request:
     /// 1. Match active suspended `tool_call_id`s -> unblock suspended MCP `tools/call` futures.
     /// 2. Or match an idle session whose committed conversation prefix + tools match -> send delta prompt.
@@ -781,6 +892,7 @@ impl SessionManager {
         self: &Arc<Self>,
         input: TurnInput<'_>,
     ) -> Result<PreparedTurn, ApiError> {
+        let _update_guard = self.update_gate.read().await;
         let incoming_fingerprints = fingerprint_messages(&input.messages);
 
         // 1. Check if any incoming Tool message resolves an in-flight suspended MCP tool call.
@@ -1005,6 +1117,7 @@ impl SessionManager {
                 input.tool_choice,
                 input.parallel_tool_calls,
             );
+            turn.last_usage = Usage::default();
             spawn_prompt_on_session(&candidate, &mut turn, delta_blocks);
 
             let guard = ActiveStepGuard::new(Arc::clone(self), candidate.mcp_id().to_string());
@@ -1428,7 +1541,11 @@ impl SessionManager {
 
     fn spawn_reaper(mgr: &Arc<Self>) {
         let weak = Arc::downgrade(mgr);
-        let check_interval = Duration::from_secs(15);
+        let check_interval = if mgr.auto_update && !mgr.auto_update_interval.is_zero() {
+            Duration::from_secs(15).min(mgr.auto_update_interval.max(Duration::from_millis(200)))
+        } else {
+            Duration::from_secs(15)
+        };
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(check_interval);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1503,8 +1620,47 @@ impl SessionManager {
                     tracing::info!(worker = w.id, "reaping idle dynamic ACP worker");
                     w.stop().await;
                 }
+
+                if mgr.auto_update && !mgr.auto_update_interval.is_zero() {
+                    let last = mgr.last_auto_update_ms.load(Ordering::Acquire);
+                    let now = now_millis();
+                    if now.saturating_sub(last) >= mgr.auto_update_interval.as_millis() as u64
+                        && !mgr.has_active_sessions()
+                    {
+                        let _ = mgr.try_auto_update_if_idle().await;
+                    }
+                }
             }
         });
+    }
+}
+
+fn usage_from_update(
+    used: u64,
+    size: u64,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+) -> Usage {
+    let prompt_tokens = input_tokens.unwrap_or(0);
+    let completion_tokens = output_tokens.unwrap_or(0);
+    let total_tokens = total_tokens.filter(|&v| v > 0).unwrap_or_else(|| if used > 0 { used } else { prompt_tokens.saturating_add(completion_tokens) });
+    Usage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        context_size: (size > 0).then_some(size),
+        context_used: (used > 0).then_some(used),
+    }
+}
+
+fn usage_from_acp(u: crate::acp::AcpUsage) -> Usage {
+    Usage {
+        prompt_tokens: u.input_tokens,
+        completion_tokens: u.output_tokens,
+        total_tokens: u.total_tokens,
+        context_size: u.context_size,
+        context_used: u.context_used,
     }
 }
 
@@ -1542,12 +1698,8 @@ fn spawn_prompt_on_session(
                                 let _ = event_tx.send(PromptEvent::TextDelta(chunk));
                             }
                         }
-                        Some(AcpSessionUpdate::UsageUpdate { used, .. }) => {
-                            let _ = event_tx.send(PromptEvent::Usage(Usage {
-                                prompt_tokens: 0,
-                                completion_tokens: 0,
-                                total_tokens: used,
-                            }));
+                        Some(AcpSessionUpdate::UsageUpdate { used, size, input_tokens, output_tokens, total_tokens }) => {
+                            let _ = event_tx.send(PromptEvent::Usage(usage_from_update(used, size, input_tokens, output_tokens, total_tokens)));
                         }
                         Some(AcpSessionUpdate::Other(_)) => {}
                         None => {
@@ -1565,12 +1717,8 @@ fn spawn_prompt_on_session(
                             AcpSessionUpdate::AgentMessageChunk(chunk) if !chunk.is_empty() => {
                                 let _ = event_tx.send(PromptEvent::TextDelta(chunk));
                             }
-                            AcpSessionUpdate::UsageUpdate { used, .. } => {
-                                let _ = event_tx.send(PromptEvent::Usage(Usage {
-                                    prompt_tokens: 0,
-                                    completion_tokens: 0,
-                                    total_tokens: used,
-                                }));
+                            AcpSessionUpdate::UsageUpdate { used, size, input_tokens, output_tokens, total_tokens } => {
+                                let _ = event_tx.send(PromptEvent::Usage(usage_from_update(used, size, input_tokens, output_tokens, total_tokens)));
                             }
                             _ => {}
                         }
@@ -1594,6 +1742,9 @@ fn emit_prompt_finished(
     agent.unsubscribe_session(acp_sid);
     match res {
         Ok(val) => {
+            if let Some(acp_usage) = crate::acp::parse_prompt_usage(&val) {
+                let _ = event_tx.send(PromptEvent::Usage(usage_from_acp(acp_usage)));
+            }
             let stop_reason = val
                 .get("stopReason")
                 .and_then(Value::as_str)
@@ -1650,7 +1801,7 @@ impl PreparedTurn {
                     text.push_str(&chunk);
                 }
                 PromptEvent::Usage(u) => {
-                    self.turn.last_usage = u;
+                    self.turn.last_usage.merge(u);
                 }
                 PromptEvent::ToolCall(first_call) => {
                     let tool_calls = self.coalesce_tool_calls(first_call, &mut text).await;
@@ -1713,7 +1864,7 @@ impl PreparedTurn {
                     text_acc.push_str(&chunk);
                 }
                 Ok(Some(PromptEvent::Usage(u))) => {
-                    self.turn.last_usage = u;
+                    self.turn.last_usage.merge(u);
                 }
                 Ok(Some(PromptEvent::Finished(_))) | Ok(None) => {
                     self.turn.prompt_active = false;

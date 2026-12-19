@@ -387,6 +387,9 @@ impl TestHarness {
                 turn_timeout_secs: 15,
                 mcp_timeout_secs,
                 max_sessions: 32,
+                auto_update: false,
+                auto_update_interval_secs: 3600,
+                auto_update_command: Vec::new(),
             },
         };
 

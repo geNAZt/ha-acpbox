@@ -34,9 +34,7 @@ impl AgentCapabilities {
         let session_caps = caps
             .get("sessionCapabilities")
             .or_else(|| caps.get("session_capabilities"));
-        let session_close = session_caps
-            .and_then(|s| s.get("close"))
-            .is_some();
+        let session_close = session_caps.and_then(|s| s.get("close")).is_some();
         let session_load = caps
             .get("loadSession")
             .and_then(Value::as_bool)
@@ -136,10 +134,26 @@ impl SessionMeta {
     }
 }
 
+/// Parsed token usage from an ACP notification or RPC result.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AcpUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub context_used: Option<u64>,
+    pub context_size: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
 pub enum AcpSessionUpdate {
     AgentMessageChunk(String),
-    UsageUpdate { used: u64, size: u64 },
+    UsageUpdate {
+        used: u64,
+        size: u64,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        total_tokens: Option<u64>,
+    },
     Other(Value),
 }
 
@@ -364,7 +378,11 @@ impl AcpAgent {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let sid = if sid.is_empty() { session_id.to_string() } else { sid };
+        let sid = if sid.is_empty() {
+            session_id.to_string()
+        } else {
+            sid
+        };
         let meta = SessionMeta::from_new_result(&result);
         Ok((sid, meta, result))
     }
@@ -386,7 +404,11 @@ impl AcpAgent {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let sid = if sid.is_empty() { session_id.to_string() } else { sid };
+        let sid = if sid.is_empty() {
+            session_id.to_string()
+        } else {
+            sid
+        };
         let meta = SessionMeta::from_new_result(&result);
         Ok((sid, meta, result))
     }
@@ -399,7 +421,10 @@ impl AcpAgent {
     ) -> Result<(String, SessionMeta, Value)> {
         let mut resume_failed = false;
         if self.capabilities.session_resume {
-            match self.session_resume(session_id, mcp_servers.clone(), timeout).await {
+            match self
+                .session_resume(session_id, mcp_servers.clone(), timeout)
+                .await
+            {
                 Ok(out) => return Ok(out),
                 Err(_) => resume_failed = true,
             }
@@ -410,7 +435,9 @@ impl AcpAgent {
             }
             return self.session_load(session_id, mcp_servers, timeout).await;
         }
-        Err(anyhow!("ACP agent does not support session/resume or session/load"))
+        Err(anyhow!(
+            "ACP agent does not support session/resume or session/load"
+        ))
     }
 
     /// Switch the session's model or mode using the appropriate ACP method
@@ -722,6 +749,86 @@ fn spawn_stdout_reader(
     });
 }
 
+fn get_opt_u64(obj: &Value, keys: &[&str]) -> Option<u64> {
+    for key in keys {
+        if let Some(v) = obj.get(*key).and_then(Value::as_u64) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Extract an optional token-like field from the top level of `update` or a nested `update.usage` object.
+fn parse_token_field(update: &Value, keys: &[&str]) -> Option<u64> {
+    let sources: [Option<&Value>; 2] = [Some(update), update.get("usage")];
+    for src in sources.into_iter().flatten() {
+        if let Some(v) = get_opt_u64(src, keys) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+pub fn parse_prompt_usage(result: &Value) -> Option<AcpUsage> {
+    let usage = result
+        .get("usage")
+        .or_else(|| result.get("_meta").and_then(|m| m.get("usage")))?;
+
+    let input_tokens = get_opt_u64(
+        usage,
+        &[
+            "inputTokens",
+            "input_tokens",
+            "promptTokens",
+            "prompt_tokens",
+        ],
+    )
+    .unwrap_or(0);
+    let output_tokens = get_opt_u64(
+        usage,
+        &[
+            "outputTokens",
+            "output_tokens",
+            "completionTokens",
+            "completion_tokens",
+        ],
+    )
+    .unwrap_or(0);
+    let mut total_tokens = get_opt_u64(usage, &["totalTokens", "total_tokens"]).unwrap_or(0);
+    let context_used = get_opt_u64(usage, &["contextUsed", "context_used", "used"]);
+    let context_size = get_opt_u64(
+        usage,
+        &[
+            "contextSize",
+            "context_size",
+            "size",
+            "contextWindow",
+            "context_window",
+        ],
+    );
+
+    if total_tokens == 0 && (input_tokens > 0 || output_tokens > 0) {
+        total_tokens = input_tokens.saturating_add(output_tokens);
+    }
+
+    if input_tokens == 0
+        && output_tokens == 0
+        && total_tokens == 0
+        && context_used.is_none()
+        && context_size.is_none()
+    {
+        return None;
+    }
+
+    Some(AcpUsage {
+        input_tokens,
+        output_tokens,
+        total_tokens,
+        context_used,
+        context_size,
+    })
+}
+
 fn parse_session_update(update: &Value) -> AcpSessionUpdate {
     match update.get("sessionUpdate").and_then(Value::as_str) {
         Some("agent_message_chunk") => {
@@ -734,9 +841,44 @@ fn parse_session_update(update: &Value) -> AcpSessionUpdate {
             AcpSessionUpdate::Other(update.clone())
         }
         Some("usage_update") => {
-            let used = update.get("used").and_then(Value::as_u64).unwrap_or(0);
-            let size = update.get("size").and_then(Value::as_u64).unwrap_or(0);
-            AcpSessionUpdate::UsageUpdate { used, size }
+            let used = get_opt_u64(update, &["used", "contextUsed", "context_used"]).unwrap_or(0);
+            let size = get_opt_u64(
+                update,
+                &[
+                    "size",
+                    "contextSize",
+                    "context_size",
+                    "contextWindow",
+                    "context_window",
+                ],
+            )
+            .unwrap_or(0);
+            let input_tokens = parse_token_field(
+                update,
+                &[
+                    "inputTokens",
+                    "input_tokens",
+                    "promptTokens",
+                    "prompt_tokens",
+                ],
+            );
+            let output_tokens = parse_token_field(
+                update,
+                &[
+                    "outputTokens",
+                    "output_tokens",
+                    "completionTokens",
+                    "completion_tokens",
+                ],
+            );
+            let total_tokens = parse_token_field(update, &["totalTokens", "total_tokens"]);
+            AcpSessionUpdate::UsageUpdate {
+                used,
+                size,
+                input_tokens,
+                output_tokens,
+                total_tokens,
+            }
         }
         _ => AcpSessionUpdate::Other(update.clone()),
     }
@@ -838,5 +980,156 @@ mod tests {
         });
         let meta = SessionMeta::from_new_result(&new_res);
         assert_eq!(meta.catalog_models(), &["gemini-4-carbon-medium"]);
+    }
+
+    #[test]
+    fn parses_usage_update_with_used_and_size() {
+        let update = json!({
+            "sessionUpdate": "usage_update",
+            "used": 100,
+            "size": 200,
+        });
+        match parse_session_update(&update) {
+            AcpSessionUpdate::UsageUpdate {
+                used,
+                size,
+                input_tokens,
+                output_tokens,
+                total_tokens,
+            } => {
+                assert_eq!(used, 100);
+                assert_eq!(size, 200);
+                assert_eq!(input_tokens, None);
+                assert_eq!(output_tokens, None);
+                assert_eq!(total_tokens, None);
+            }
+            other => panic!("expected UsageUpdate, got {other:?}"),
+        }
+
+        // aliases for used/size
+        let alias = json!({
+            "sessionUpdate": "usage_update",
+            "contextUsed": 42,
+            "contextSize": 84,
+        });
+        match parse_session_update(&alias) {
+            AcpSessionUpdate::UsageUpdate { used, size, .. } => {
+                assert_eq!(used, 42);
+                assert_eq!(size, 84);
+            }
+            other => panic!("expected UsageUpdate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_usage_update_with_optional_token_fields() {
+        // top-level camelCase token fields
+        let update = json!({
+            "sessionUpdate": "usage_update",
+            "used": 10,
+            "size": 100,
+            "inputTokens": 5,
+            "outputTokens": 7,
+            "totalTokens": 12,
+        });
+        match parse_session_update(&update) {
+            AcpSessionUpdate::UsageUpdate {
+                input_tokens,
+                output_tokens,
+                total_tokens,
+                ..
+            } => {
+                assert_eq!(input_tokens, Some(5));
+                assert_eq!(output_tokens, Some(7));
+                assert_eq!(total_tokens, Some(12));
+            }
+            other => panic!("expected UsageUpdate, got {other:?}"),
+        }
+
+        // nested usage object with snake_case aliases (prompt/completion tokens)
+        let update = json!({
+            "sessionUpdate": "usage_update",
+            "context_used": 9,
+            "context_size": 90,
+            "usage": {
+                "prompt_tokens": 3,
+                "completionTokens": 4,
+                "total_tokens": 7,
+            }
+        });
+        match parse_session_update(&update) {
+            AcpSessionUpdate::UsageUpdate {
+                used,
+                size,
+                input_tokens,
+                output_tokens,
+                total_tokens,
+            } => {
+                assert_eq!(used, 9);
+                assert_eq!(size, 90);
+                assert_eq!(input_tokens, Some(3));
+                assert_eq!(output_tokens, Some(4));
+                assert_eq!(total_tokens, Some(7));
+            }
+            other => panic!("expected UsageUpdate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_prompt_usage_camel_and_snake() {
+        let res = json!({
+            "usage": {
+                "inputTokens": 10,
+                "outputTokens": 5,
+                "contextUsed": 15,
+                "contextSize": 100,
+            }
+        });
+        let usage = parse_prompt_usage(&res).expect("should parse");
+        assert_eq!(usage.input_tokens, 10);
+        assert_eq!(usage.output_tokens, 5);
+        assert_eq!(usage.total_tokens, 15); // computed
+        assert_eq!(usage.context_used, Some(15));
+        assert_eq!(usage.context_size, Some(100));
+
+        let res2 = json!({
+            "usage": {
+                "input_tokens": 3,
+                "output_tokens": 4,
+                "total_tokens": 7,
+                "context_used": 11,
+                "context_size": 55,
+            }
+        });
+        let usage2 = parse_prompt_usage(&res2).expect("should parse");
+        assert_eq!(usage2.input_tokens, 3);
+        assert_eq!(usage2.output_tokens, 4);
+        assert_eq!(usage2.total_tokens, 7); // explicit total preserved
+        assert_eq!(usage2.context_used, Some(11));
+        assert_eq!(usage2.context_size, Some(55));
+    }
+
+    #[test]
+    fn parses_prompt_usage_from_meta() {
+        let res = json!({
+            "_meta": {
+                "usage": {
+                    "promptTokens": 8,
+                    "completionTokens": 9,
+                }
+            }
+        });
+        let usage = parse_prompt_usage(&res).expect("should parse from _meta.usage");
+        assert_eq!(usage.input_tokens, 8);
+        assert_eq!(usage.output_tokens, 9);
+        assert_eq!(usage.total_tokens, 17);
+    }
+
+    #[test]
+    fn parse_prompt_usage_absent_returns_none() {
+        assert_eq!(parse_prompt_usage(&json!({})), None);
+        assert_eq!(parse_prompt_usage(&json!({"result": {}})), None);
+        // empty usage object yields no signal -> None
+        assert_eq!(parse_prompt_usage(&json!({"usage": {}})), None);
     }
 }

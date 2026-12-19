@@ -159,6 +159,18 @@ def generate_config(data_dir: Path, options_path: Path) -> Path:
     if mcp_timeout_secs == 0:
         mcp_timeout_secs = 1800
 
+    auto_update_raw = options.get("auto_update", True)
+    if isinstance(auto_update_raw, str):
+        auto_update = auto_update_raw.strip().lower() in {"1", "true", "yes", "on"}
+    else:
+        auto_update = bool(auto_update_raw)
+
+    auto_update_interval_raw = options.get("auto_update_interval_secs", 3600)
+    try:
+        auto_update_interval_secs = max(0, int(auto_update_interval_raw))
+    except (TypeError, ValueError):
+        auto_update_interval_secs = 3600
+
     acpbox_config = {
         "acp": {
             "command": build_acp_command(options),
@@ -173,6 +185,8 @@ def generate_config(data_dir: Path, options_path: Path) -> Path:
             "max_workers": max_workers,
             "threads": 1,
             "mcp_timeout_secs": mcp_timeout_secs,
+            "auto_update": auto_update,
+            "auto_update_interval_secs": auto_update_interval_secs,
         },
     }
 
