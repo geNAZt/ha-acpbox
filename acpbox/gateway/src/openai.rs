@@ -15,6 +15,31 @@ pub struct StreamOptions {
 
 // ---------- Requests ----------
 
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ReasoningConfig {
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum StopSequence {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl StopSequence {
+    pub fn into_vec(self) -> Vec<String> {
+        let items = match self {
+            StopSequence::Single(s) => vec![s],
+            StopSequence::Multiple(v) => v,
+        };
+        items.into_iter().filter(|s| !s.is_empty()).collect()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatCompletionRequest {
     #[serde(default = "default_model")]
@@ -36,6 +61,84 @@ pub struct ChatCompletionRequest {
     pub metadata: Option<Value>,
     #[serde(default)]
     pub prompt_cache_key: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub reasoning: Option<ReasoningConfig>,
+    #[serde(default)]
+    pub response_format: Option<Value>,
+    #[serde(default)]
+    pub stop: Option<StopSequence>,
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    #[serde(default)]
+    pub top_p: Option<f64>,
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+    #[serde(default)]
+    pub max_completion_tokens: Option<u64>,
+    /// Legacy OpenAI functions API; prefer `tools`.
+    #[serde(default)]
+    pub functions: Option<Vec<Value>>,
+    /// Legacy OpenAI function_call API; prefer `tool_choice`.
+    #[serde(default)]
+    pub function_call: Option<Value>,
+}
+
+impl ChatCompletionRequest {
+    pub fn effective_reasoning_effort(&self) -> Option<&str> {
+        for value in [
+            self.reasoning_effort.as_deref(),
+            self.reasoning.as_ref().and_then(|r| r.effort.as_deref()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+        None
+    }
+
+    pub fn effective_stop_sequences(&self) -> Vec<String> {
+        self.stop
+            .clone()
+            .map(StopSequence::into_vec)
+            .unwrap_or_default()
+    }
+
+    pub fn effective_tools(&self) -> Vec<Value> {
+        if let Some(tools) = &self.tools {
+            if !tools.is_empty() {
+                return tools.clone();
+            }
+        }
+        self.functions
+            .as_ref()
+            .map(|functions| {
+                functions
+                    .iter()
+                    .map(|f| json!({ "type": "function", "function": f }))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn effective_tool_choice(&self) -> Option<Value> {
+        if let Some(choice) = &self.tool_choice {
+            return Some(choice.clone());
+        }
+        let legacy = self.function_call.as_ref()?;
+        match legacy {
+            Value::String(s) if s == "none" || s == "auto" => Some(legacy.clone()),
+            _ => {
+                let name = legacy.get("name")?.as_str()?;
+                Some(json!({ "type": "function", "function": { "name": name } }))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -61,6 +164,30 @@ pub struct ResponseRequest {
     pub user: Option<String>,
     #[serde(default)]
     pub metadata: Option<Value>,
+    #[serde(default)]
+    pub reasoning: Option<ReasoningConfig>,
+    #[serde(default)]
+    pub text: Option<Value>,
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    #[serde(default)]
+    pub top_p: Option<f64>,
+    #[serde(default)]
+    pub max_output_tokens: Option<u64>,
+}
+
+impl ResponseRequest {
+    pub fn effective_reasoning_effort(&self) -> Option<&str> {
+        self.reasoning
+            .as_ref()
+            .and_then(|r| r.effort.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn effective_response_format(&self) -> Option<&Value> {
+        self.text.as_ref().and_then(|t| t.get("format"))
+    }
 }
 
 // ---------- Responses ----------
@@ -204,6 +331,52 @@ pub fn new_chat_completion(
         usage,
         acp,
     }
+}
+
+// ---------- Reasoning attachments ----------
+
+pub fn chat_completion_reasoning_chunk(
+    id: &str,
+    created: i64,
+    model: &str,
+    reasoning_delta: &str,
+) -> Value {
+    json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": { "reasoning_content": reasoning_delta },
+            "finish_reason": null,
+        }],
+    })
+}
+
+pub fn attach_reasoning_content(resp: &mut Value, reasoning: &str) {
+    if reasoning.is_empty() {
+        return;
+    }
+    resp["choices"][0]["message"]["reasoning_content"] = json!(reasoning);
+}
+
+pub fn attach_responses_reasoning(resp: &mut Value, reasoning: &str) {
+    if reasoning.is_empty() {
+        return;
+    }
+    let item = json!({
+        "id": format!("rs_{}", uuid::Uuid::new_v4().simple()),
+        "type": "reasoning",
+        "summary": [{ "type": "summary_text", "text": reasoning }],
+    });
+    if !resp["output"].is_array() {
+        resp["output"] = json!([]);
+    }
+    resp["output"]
+        .as_array_mut()
+        .expect("output initialized as array above")
+        .insert(0, item);
 }
 
 // ---------- Responses API ----------
@@ -362,12 +535,176 @@ mod tests {
             "hi",
             &[],
             "chatcmpl-1",
-            Usage { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3, ..Default::default() },
+            Usage {
+                prompt_tokens: 1,
+                completion_tokens: 2,
+                total_tokens: 3,
+                ..Default::default()
+            },
             None,
         );
         let v = serde_json::to_value(&body).unwrap();
         assert!(v["usage"].get("context_size").is_none());
         assert!(v["usage"].get("context_used").is_none());
+    }
+
+    fn chat_request_from(value: Value) -> ChatCompletionRequest {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn minimal_chat_request() -> Value {
+        json!({ "messages": [] })
+    }
+
+    #[test]
+    fn effective_reasoning_effort_prefers_top_level_then_nested() {
+        let req = chat_request_from(json!({
+            "messages": [],
+            "reasoning_effort": "low",
+            "reasoning": { "effort": "high" },
+        }));
+        assert_eq!(req.effective_reasoning_effort(), Some("low"));
+
+        let req = chat_request_from(json!({
+            "messages": [],
+            "reasoning_effort": "  ",
+            "reasoning": { "effort": " high " },
+        }));
+        assert_eq!(req.effective_reasoning_effort(), Some("high"));
+
+        let req = chat_request_from(minimal_chat_request());
+        assert_eq!(req.effective_reasoning_effort(), None);
+    }
+
+    #[test]
+    fn effective_stop_sequences_handles_single_and_multiple() {
+        let req = chat_request_from(json!({ "messages": [], "stop": "HALT" }));
+        assert_eq!(req.effective_stop_sequences(), vec!["HALT"]);
+
+        let req = chat_request_from(json!({
+            "messages": [],
+            "stop": ["a", "", "b"],
+        }));
+        assert_eq!(req.effective_stop_sequences(), vec!["a", "b"]);
+
+        let req = chat_request_from(minimal_chat_request());
+        assert_eq!(req.effective_stop_sequences(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn effective_tools_prefers_tools_over_legacy_functions() {
+        let req = chat_request_from(json!({
+            "messages": [],
+            "tools": [{ "type": "function", "function": { "name": "modern" } }],
+            "functions": [{ "name": "legacy" }],
+        }));
+        let tools = req.effective_tools();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["function"]["name"], json!("modern"));
+
+        let req = chat_request_from(json!({
+            "messages": [],
+            "functions": [{ "name": "legacy", "parameters": {} }],
+        }));
+        let tools = req.effective_tools();
+        assert_eq!(
+            tools,
+            vec![json!({ "type": "function", "function": { "name": "legacy", "parameters": {} } })]
+        );
+
+        let req = chat_request_from(minimal_chat_request());
+        assert!(req.effective_tools().is_empty());
+    }
+
+    #[test]
+    fn effective_tool_choice_converts_legacy_function_call() {
+        let req = chat_request_from(json!({
+            "messages": [],
+            "tool_choice": "required",
+            "function_call": "auto",
+        }));
+        assert_eq!(req.effective_tool_choice(), Some(json!("required")));
+
+        let req = chat_request_from(json!({ "messages": [], "function_call": "none" }));
+        assert_eq!(req.effective_tool_choice(), Some(json!("none")));
+
+        let req = chat_request_from(json!({
+            "messages": [],
+            "function_call": { "name": "get_weather" },
+        }));
+        assert_eq!(
+            req.effective_tool_choice(),
+            Some(json!({ "type": "function", "function": { "name": "get_weather" } }))
+        );
+
+        let req = chat_request_from(minimal_chat_request());
+        assert_eq!(req.effective_tool_choice(), None);
+    }
+
+    #[test]
+    fn response_request_reasoning_and_format_helpers() {
+        let req: ResponseRequest = serde_json::from_value(json!({
+            "reasoning": { "effort": " medium " },
+            "text": { "format": { "type": "json_object" } },
+        }))
+        .unwrap();
+        assert_eq!(req.effective_reasoning_effort(), Some("medium"));
+        assert_eq!(
+            req.effective_response_format(),
+            Some(&json!({ "type": "json_object" }))
+        );
+
+        let req: ResponseRequest = serde_json::from_value(json!({
+            "reasoning": { "effort": "  " },
+        }))
+        .unwrap();
+        assert_eq!(req.effective_reasoning_effort(), None);
+        assert_eq!(req.effective_response_format(), None);
+    }
+
+    #[test]
+    fn attach_reasoning_content_sets_message_field() {
+        let mut resp = json!({ "choices": [{ "message": { "role": "assistant" } }] });
+        attach_reasoning_content(&mut resp, "thinking hard");
+        assert_eq!(
+            resp["choices"][0]["message"]["reasoning_content"],
+            json!("thinking hard")
+        );
+
+        let mut empty = json!({ "choices": [{ "message": {} }] });
+        attach_reasoning_content(&mut empty, "");
+        assert!(empty["choices"][0]["message"]
+            .get("reasoning_content")
+            .is_none());
+    }
+
+    #[test]
+    fn attach_responses_reasoning_prepends_reasoning_item() {
+        let mut resp = json!({
+            "output": [{ "type": "message", "content": [] }],
+        });
+        attach_responses_reasoning(&mut resp, "plan");
+        let output = resp["output"].as_array().unwrap();
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[0]["type"], json!("reasoning"));
+        assert!(output[0]["id"].as_str().unwrap().starts_with("rs_"));
+        assert_eq!(output[0]["summary"][0]["type"], json!("summary_text"));
+        assert_eq!(output[0]["summary"][0]["text"], json!("plan"));
+        assert_eq!(output[1]["type"], json!("message"));
+
+        let mut empty = json!({ "output": [] });
+        attach_responses_reasoning(&mut empty, "");
+        assert_eq!(empty["output"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn chat_completion_reasoning_chunk_shape() {
+        let chunk = chat_completion_reasoning_chunk("chatcmpl-1", 123, "m", "delta");
+        assert_eq!(chunk["object"], json!("chat.completion.chunk"));
+        assert_eq!(
+            chunk["choices"][0]["delta"]["reasoning_content"],
+            json!("delta")
+        );
     }
 
     #[test]

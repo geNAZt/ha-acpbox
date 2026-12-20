@@ -77,6 +77,64 @@ impl McpToolResult {
                                 out.push(json!({"type": "text", "text": format!("[image: {u}]")}));
                             }
                         }
+                        "file" | "input_file" => {
+                            let file = item.get("file").filter(|v| v.is_object()).unwrap_or(item);
+                            let filename = file.get("filename").and_then(Value::as_str);
+                            let file_url = file.get("file_url").and_then(Value::as_str);
+                            let file_id = file.get("file_id").and_then(Value::as_str);
+                            let file_data = file.get("file_data").and_then(Value::as_str);
+
+                            let fd = file_data.map(str::trim).filter(|s| !s.is_empty());
+                            if let Some(fd) = fd {
+                                let (mime, b64) = match parse_data_url(fd) {
+                                    Some((mime, b64)) => {
+                                        let mime = if mime == "application/octet-stream" {
+                                            filename
+                                                .map(infer_mime_type_from_filename)
+                                                .unwrap_or(mime.as_str())
+                                        } else {
+                                            mime.as_str()
+                                        };
+                                        (mime.to_string(), b64)
+                                    }
+                                    None => (
+                                        infer_mime_type_from_filename(filename.unwrap_or_default())
+                                            .to_string(),
+                                        fd.to_string(),
+                                    ),
+                                };
+                                let uri = sanitize_resource_uri(filename.unwrap_or("attachment"));
+                                out.push(json!({
+                                    "type": "resource",
+                                    "resource": {
+                                        "uri": uri,
+                                        "mimeType": mime,
+                                        "blob": b64,
+                                    }
+                                }));
+                            } else {
+                                let label = filename.or(file_url).or(file_id).unwrap_or("file");
+                                out.push(
+                                    json!({"type": "text", "text": format!("[file: {label}]")}),
+                                );
+                            }
+                        }
+                        "input_audio" => {
+                            let audio = item
+                                .get("input_audio")
+                                .filter(|v| v.is_object())
+                                .unwrap_or(item);
+                            if let (Some(data), Some(fmt)) = (
+                                audio.get("data").and_then(Value::as_str),
+                                audio.get("format").and_then(Value::as_str),
+                            ) {
+                                out.push(json!({
+                                    "type": "audio",
+                                    "mimeType": audio_format_to_mime(fmt),
+                                    "data": data.trim(),
+                                }));
+                            }
+                        }
                         _ => {
                             out.push(json!({"type": "text", "text": item.to_string()}));
                         }
@@ -108,13 +166,90 @@ pub struct PendingToolCall {
 pub fn parse_data_url(url: &str) -> Option<(String, String)> {
     let rest = url.trim().strip_prefix("data:")?;
     let (meta, data) = rest.split_once(',')?;
-    let mime = meta.strip_suffix(";base64")?;
+    let mime_raw = meta.strip_suffix(";base64")?;
+    let mime = mime_raw.split(';').next().unwrap_or("").trim();
     let mime = if mime.is_empty() {
         "application/octet-stream"
     } else {
         mime
     };
     Some((mime.to_string(), data.trim().to_string()))
+}
+
+/// Infer a MIME type from a filename's extension; falls back to
+/// `application/octet-stream` for unknown or missing extensions.
+pub fn infer_mime_type_from_filename(filename: &str) -> &'static str {
+    let ext = filename.rsplit_once('.').map(|(_, e)| e.to_lowercase());
+    match ext.as_deref() {
+        Some("pdf") => "application/pdf",
+        Some("txt") => "text/plain",
+        Some("md") | Some("markdown") => "text/markdown",
+        Some("json") => "application/json",
+        Some("csv") => "text/csv",
+        Some("html") | Some("htm") => "text/html",
+        Some("xml") => "application/xml",
+        Some("yaml") | Some("yml") => "application/yaml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("wav") => "audio/wav",
+        Some("mp3") => "audio/mpeg",
+        Some("ogg") => "audio/ogg",
+        Some("flac") => "audio/flac",
+        Some("m4a") => "audio/mp4",
+        Some("mp4") => "video/mp4",
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("pptx") => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Build a clean `file:///...` URI from a filename, percent-encoding any byte
+/// that is not ASCII alphanumeric or one of `-`, `_`, `.`, `/`, `~`.
+pub fn sanitize_resource_uri(filename: &str) -> String {
+    let cleaned: String = filename
+        .trim()
+        .replace('\\', "/")
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != "..")
+        .collect::<Vec<_>>()
+        .join("/");
+    let cleaned = if cleaned.is_empty() {
+        "attachment".to_string()
+    } else {
+        cleaned
+    };
+
+    let mut encoded = String::with_capacity(cleaned.len());
+    for b in cleaned.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'/' | b'~' => {
+                encoded.push(b as char)
+            }
+            _ => encoded.push_str(&format!("%{b:02X}")),
+        }
+    }
+    format!("file:///{encoded}")
+}
+
+/// Map an audio `format` string (e.g. OpenAI's `input_audio.format`) to a MIME
+/// type. Already-qualified values containing `/` pass through unchanged.
+pub fn audio_format_to_mime(format: &str) -> String {
+    let fmt = format.trim().to_lowercase();
+    match fmt.as_str() {
+        "wav" => "audio/wav".to_string(),
+        "mp3" | "mpeg" => "audio/mpeg".to_string(),
+        "ogg" => "audio/ogg".to_string(),
+        "flac" => "audio/flac".to_string(),
+        "m4a" | "mp4" => "audio/mp4".to_string(),
+        "webm" => "audio/webm".to_string(),
+        "" => "audio/wav".to_string(),
+        other if other.contains('/') => other.to_string(),
+        other => format!("audio/{other}"),
+    }
 }
 
 /// Extract the forced function name if `tool_choice` specifies a single tool.
@@ -913,6 +1048,84 @@ mod tests {
         );
         assert_eq!(forced.len(), 1);
         assert_eq!(forced[0].name, "get_clock");
+    }
+
+    #[test]
+    fn parse_data_url_strips_mime_parameters() {
+        let (mime, data) = parse_data_url("data:text/plain;charset=utf-8;base64,aGVsbG8=").unwrap();
+        assert_eq!(mime, "text/plain");
+        assert_eq!(data, "aGVsbG8=");
+
+        let (mime, data) = parse_data_url("data:;base64,AAAA").unwrap();
+        assert_eq!(mime, "application/octet-stream");
+        assert_eq!(data, "AAAA");
+
+        assert!(parse_data_url("not-a-data-url").is_none());
+    }
+
+    #[test]
+    fn infers_mime_type_from_filename() {
+        assert_eq!(
+            infer_mime_type_from_filename("report.PDF"),
+            "application/pdf"
+        );
+        assert_eq!(infer_mime_type_from_filename("notes.txt"), "text/plain");
+        assert_eq!(infer_mime_type_from_filename("photo.JPG"), "image/jpeg");
+        assert_eq!(infer_mime_type_from_filename("clip.mp3"), "audio/mpeg");
+        assert_eq!(infer_mime_type_from_filename("deck.pptx"), {
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        });
+        assert_eq!(
+            infer_mime_type_from_filename("noext"),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            infer_mime_type_from_filename("weird.unknownext"),
+            "application/octet-stream"
+        );
+    }
+
+    #[test]
+    fn sanitizes_resource_uri() {
+        assert_eq!(sanitize_resource_uri("report.pdf"), "file:///report.pdf");
+        assert_eq!(sanitize_resource_uri("  "), "file:///attachment");
+        assert_eq!(sanitize_resource_uri(""), "file:///attachment");
+        // Windows-style separators are normalized; `..` segments are stripped.
+        assert_eq!(sanitize_resource_uri("a\\..\\b.txt"), "file:///a/b.txt");
+        assert_eq!(
+            sanitize_resource_uri("../../etc/passwd"),
+            "file:///etc/passwd"
+        );
+        // Non-safe bytes are percent-encoded with uppercase hex.
+        assert_eq!(
+            sanitize_resource_uri("my file (1).txt"),
+            "file:///my%20file%20%281%29.txt"
+        );
+    }
+
+    #[test]
+    fn converts_file_and_audio_content_blocks() {
+        let content = json!([
+            {
+                "type": "file",
+                "file": {
+                    "filename": "doc.pdf",
+                    "file_data": "data:application/pdf;base64,JVBERi0x"
+                }
+            },
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "  AACgdHR0ICA=", "format": "mp3"}
+            }
+        ]);
+        let res = McpToolResult::from_openai_content(Some(&content), false);
+        assert_eq!(res.content[0]["type"], "resource");
+        assert_eq!(res.content[0]["resource"]["uri"], "file:///doc.pdf");
+        assert_eq!(res.content[0]["resource"]["mimeType"], "application/pdf");
+        assert_eq!(res.content[0]["resource"]["blob"], "JVBERi0x");
+        assert_eq!(res.content[1]["type"], "audio");
+        assert_eq!(res.content[1]["mimeType"], "audio/mpeg");
+        assert_eq!(res.content[1]["data"], "AACgdHR0ICA=");
     }
 
     #[test]

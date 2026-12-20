@@ -544,11 +544,22 @@ async fn chained_mcp_tool_calls_suspend_and_resume_across_openai_turns() {
     let (m_status, models_raw) = h.request("GET", "/v1/models", None).await;
     assert_eq!(m_status, 200);
     let models_json: Value = serde_json::from_str(&models_raw).unwrap();
-    assert!(models_json["data"]
+    let model_ids: Vec<String> = models_json["data"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|m| m["id"] == "claude-sonnet-5-5-high"));
+        .filter_map(|m| m["id"].as_str().map(String::from))
+        .collect();
+    assert!(
+        model_ids.contains(&"claude-sonnet-5-5".to_string()),
+        "expected stripped model 'claude-sonnet-5-5' in /v1/models, got: {:?}",
+        model_ids
+    );
+    assert!(
+        !model_ids.contains(&"claude-sonnet-5-5-high".to_string()),
+        "tiered model 'claude-sonnet-5-5-high' should NOT appear in /v1/models, got: {:?}",
+        model_ids
+    );
 
     let (c2_status, c2) = h
         .post_json(

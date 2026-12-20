@@ -199,6 +199,242 @@ for raw_line in sys.stdin:
     handle(msg)
 "#;
 
+const MOCK_RESOURCE_AGENT_PY: &str = r#"
+import json
+import sys
+
+send_lock = __import__("threading").Lock()
+sessions = {}
+session_counter = 0
+
+def send(obj):
+    with send_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def result_for(sid):
+    return {
+        "sessionId": sid,
+        "models": {"availableModels": [{"modelId": "mock-model"}], "currentModelId": "mock-model"},
+        "modes": {"availableModes": [{"id": "default"}], "currentModeId": "default"},
+    }
+
+def handle(req):
+    global session_counter
+    method = req.get("method")
+    params = req.get("params") or {}
+    rid = req.get("id")
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "mcpCapabilities": {"http": True},
+                    "sessionCapabilities": {"close": {}, "load": {}, "resume": {}},
+                    "loadSession": True,
+                    "promptCapabilities": {
+                        "image": True,
+                        "audio": True,
+                        "embeddedContext": True,
+                    },
+                },
+            },
+        })
+        return
+
+    if method == "session/new":
+        session_counter += 1
+        sid = f"res-sess-{session_counter}"
+        sessions[sid] = {"turn": 0}
+        send({"jsonrpc": "2.0", "id": rid, "result": result_for(sid)})
+        return
+
+    if method == "session/prompt":
+        sid = params.get("sessionId")
+        sess = sessions.get(sid)
+        if not sess:
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "unknown session"}})
+            return
+        sess["turn"] += 1
+        # Inspect the prompt blocks for an embedded resource block and echo its
+        # exact ACP payload back as the assistant text reply.
+        reply = "no-resource-found"
+        for block in params.get("prompt") or []:
+            if block.get("type") == "resource":
+                res = block.get("resource") or {}
+                reply = f"uri={res.get('uri')};mime={res.get('mimeType')};blob={res.get('blob')}"
+                break
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": reply},
+                },
+            },
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        return
+
+    if method == "session/close":
+        sessions.pop(params.get("sessionId"), None)
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+        return
+
+    # Unknown method -> error
+    send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"unknown method {method}"}})
+
+for raw_line in sys.stdin:
+    raw_line = raw_line.strip()
+    if not raw_line:
+        continue
+    try:
+        msg = json.loads(raw_line)
+    except Exception:
+        continue
+    handle(msg)
+"#;
+
+const MOCK_RICH_FEATURES_AGENT_PY: &str = r#"
+import json
+import sys
+
+send_lock = __import__("threading").Lock()
+sessions = {}
+session_counter = 0
+
+def send(obj):
+    with send_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def result_for(sid):
+    return {
+        "sessionId": sid,
+        "models": {"availableModels": [{"modelId": "mock-model"}], "currentModelId": "mock-model"},
+        "modes": {"availableModes": [{"id": "default"}], "currentModeId": "default"},
+        "configOptions": [
+            {
+                "id": "thought_level",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "high",
+                "options": [
+                    {"value": "low"},
+                    {"value": "medium"},
+                    {"value": "high"},
+                    {"value": "xhigh"},
+                ],
+            }
+        ],
+    }
+
+def handle(req):
+    global session_counter
+    method = req.get("method")
+    params = req.get("params") or {}
+    rid = req.get("id")
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "promptCapabilities": {"image": True, "audio": True, "embeddedContext": True},
+                    "sessionCapabilities": {"fork": {}, "close": {}, "list": {}},
+                },
+                "_meta": {"antigravity": {"systemPrompt": {"append": True}, "turnUsage": True}},
+            },
+        })
+        return
+
+    if method == "session/new":
+        session_counter += 1
+        sid = f"rich-sess-{session_counter}"
+        sys_append = (
+            (params.get("_meta") or {}).get("antigravity", {}).get("systemPrompt", {}).get("append")
+        )
+        sessions[sid] = {"turn": 0, "sys_append": sys_append, "config_options": {}}
+        send({"jsonrpc": "2.0", "id": rid, "result": result_for(sid)})
+        return
+
+    if method == "session/set_config_option":
+        sess = sessions.get(params.get("sessionId"))
+        if sess is not None:
+            sess["config_options"][params.get("configId")] = params.get("value")
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+        return
+
+    if method == "session/prompt":
+        sid = params.get("sessionId")
+        sess = sessions.get(sid)
+        if not sess:
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "unknown session"}})
+            return
+        sess["turn"] += 1
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "agent_thought_chunk",
+                       "content": {"type": "text", "text": "thinking-step"}},
+        }})
+        thought = (sess.get("config_options") or {}).get("thought_level")
+        has_sys_tag = False
+        res = "none"
+        for block in params.get("prompt") or []:
+            btype = block.get("type")
+            if btype == "resource":
+                r = block.get("resource") or {}
+                res = "{}|{}|{}".format(r.get("uri"), r.get("mimeType"), r.get("blob"))
+            elif btype == "text":
+                if "<system_instructions>" in (block.get("text") or ""):
+                    has_sys_tag = True
+        report = ("sys_append={sys_append} thought={thought} has_sys_tag={has_sys_tag} "
+                  "res={res} TAIL_STOP_HERE_EXTRA").format(
+            sys_append=sess.get("sys_append"),
+            thought=thought,
+            has_sys_tag=str(bool(has_sys_tag)).lower(),
+            res=res,
+        )
+        # Emit the report as two separate message chunks so live streaming sees multiple deltas.
+        mid = len(report) // 2
+        for part in (report[:mid], report[mid:]):
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk",
+                           "content": {"type": "text", "text": part}},
+            }})
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "stopReason": "end_turn",
+            "_meta": {"antigravity": {"turnUsage": {"inputTokens": 12, "outputTokens": 7, "totalTokens": 19}}},
+        }})
+        return
+
+    if method == "session/close":
+        sessions.pop(params.get("sessionId"), None)
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+        return
+
+    # Unknown method -> error
+    send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"unknown method {method}"}})
+
+for raw_line in sys.stdin:
+    raw_line = raw_line.strip()
+    if not raw_line:
+        continue
+    try:
+        msg = json.loads(raw_line)
+    except Exception:
+        continue
+    handle(msg)
+"#;
+
 struct TestGateway {
     addr: SocketAddr,
     sessions: Arc<SessionManager>,
@@ -325,6 +561,57 @@ fn decode_chunked(mut input: &str) -> String {
         input = &rest[len + 2..];
     }
     out
+}
+
+/// Raw HTTP request helper supporting arbitrary methods, content types, and bodies
+/// (needed for multipart uploads and non-POST file/responses CRUD endpoints).
+async fn raw_req(
+    gw: &TestGateway,
+    method: &str,
+    path: &str,
+    session_key: &str,
+    content_type: &str,
+    body: &str,
+) -> (u16, String) {
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: {content_type}\r\nConnection: close\r\nContent-Length: {}\r\nX-Session-Id: {session_key}\r\n\r\n{body}",
+        gw.addr,
+        body.len()
+    );
+    let mut stream = TcpStream::connect(gw.addr).await.expect("connect");
+    stream.write_all(req.as_bytes()).await.expect("write req");
+    stream.flush().await.expect("flush");
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.expect("read resp");
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body_raw) = text.split_once("\r\n\r\n").expect("http split");
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .expect("status code");
+    let is_chunked = head.lines().any(|l| {
+        l.to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+    });
+    let decoded = if is_chunked {
+        decode_chunked(body_raw)
+    } else {
+        body_raw.to_string()
+    };
+    (status, decoded)
+}
+
+/// Parse the `data:` JSON payloads out of an SSE body.
+fn sse_data(raw: &str) -> Vec<Value> {
+    raw.lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect()
 }
 
 /// Parse the usage object from a chat completions response body or an SSE frame set.
@@ -621,6 +908,352 @@ async fn test_auto_update_only_runs_when_no_session_active() {
     // Workers should have been restarted cleanly: a fresh request still succeeds.
     let (status2, raw2) = post_chat(&gw, "auto-update-key-2", &body).await;
     assert_eq!(status2, 200, "post-update request failed: {raw2}");
+
+    gw.sessions.shutdown_all().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_chat_completions_forwards_file_attachment_as_acp_resource() {
+    let root = std::env::temp_dir().join(format!(
+        "acpbox-e2e-features-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).expect("create shared home dir");
+
+    let gw = start_gateway(&home, MOCK_RESOURCE_AGENT_PY, |_| {}).await;
+
+    // An OpenAI-style `file` content block with an inline data URL must be
+    // translated into an ACP `resource` block and reach the agent intact.
+    let body = json!({
+        "model": "default",
+        "stream": false,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "file", "file": {"filename": "label.pdf", "file_data": "data:application/pdf;base64,JVBERi0xLjQK"}},
+                {"type": "text", "text": "Read this PDF"}
+            ]
+        }]
+    });
+    let (status, raw) = post_chat(&gw, "resource-test-1", &body).await;
+    assert_eq!(
+        status, 200,
+        "chat completions with file attachment failed: {raw}"
+    );
+    assert!(
+        raw.contains("uri=file:///label.pdf;mime=application/pdf;blob=JVBERi0xLjQK"),
+        "expected the ACP resource echo in the response body: {raw}"
+    );
+
+    gw.sessions.shutdown_all().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_reasoning_effort_thought_chunks_native_system_prompt_and_response_format() {
+    let root = std::env::temp_dir().join(format!(
+        "acpbox-e2e-features-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).expect("create shared home dir");
+
+    let gw = start_gateway(&home, MOCK_RICH_FEATURES_AGENT_PY, |_| {}).await;
+
+    // reasoning_effort LOW must select the `low` thought_level config option; the system
+    // message and the json_object response_format directive must arrive via the native
+    // system-prompt append channel (no <system_instructions> block); the stop sequence
+    // must truncate the agent output; turn usage must come from the prompt result _meta.
+    let body = json!({
+        "model": "mock-model",
+        "stream": false,
+        "stop": ["STOP_HERE"],
+        "reasoning_effort": "LOW",
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "hi"}
+        ]
+    });
+    let (status, raw) = post_chat(&gw, "rich-chat-1", &body).await;
+    assert_eq!(status, 200, "chat completions failed: {raw}");
+
+    let resp: Value = serde_json::from_str(&raw).expect("chat json");
+    let message = &resp["choices"][0]["message"];
+    assert_eq!(
+        message["reasoning_content"],
+        json!("thinking-step"),
+        "expected the thought chunk as reasoning_content: {raw}"
+    );
+    let content = message["content"].as_str().unwrap_or("").to_string();
+    assert!(
+        content.contains("sys_append="),
+        "expected sys_append report in content: {content}"
+    );
+    assert!(
+        content.contains("thought=low"),
+        "expected reasoning_effort LOW mapped to thought=low: {content}"
+    );
+    assert!(
+        content.contains("has_sys_tag=false"),
+        "expected no <system_instructions> block with native system prompt: {content}"
+    );
+    assert!(
+        content.contains("Be brief."),
+        "expected the system message in the appended native system prompt: {content}"
+    );
+    assert!(
+        content.contains("JSON"),
+        "expected the json_object response_format directive: {content}"
+    );
+    assert!(
+        !content.contains("STOP_HERE"),
+        "stop sequence did not truncate output: {content}"
+    );
+    assert!(
+        !content.contains("EXTRA"),
+        "tail after the stop sequence was not truncated: {content}"
+    );
+    assert_eq!(
+        resp["usage"]["total_tokens"],
+        json!(19),
+        "expected turn usage from prompt result _meta: {raw}"
+    );
+
+    gw.sessions.shutdown_all().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_files_api_upload_and_file_id_reference() {
+    let root = std::env::temp_dir().join(format!(
+        "acpbox-e2e-features-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).expect("create shared home dir");
+
+    let gw = start_gateway(&home, MOCK_RICH_FEATURES_AGENT_PY, |_| {}).await;
+
+    // Upload via multipart/form-data without a part Content-Type so the gateway must
+    // infer application/pdf from the .pdf filename.
+    let boundary = "acpbox-rich-features-boundary";
+    let multipart = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"spec.pdf\"\r\n\r\n%PDF-1.4\n\r\n--{boundary}--\r\n"
+    );
+    let (status, raw) = raw_req(
+        &gw,
+        "POST",
+        "/v1/files",
+        "rich-files-1",
+        &format!("multipart/form-data; boundary={boundary}"),
+        &multipart,
+    )
+    .await;
+    assert_eq!(status, 200, "file upload failed: {raw}");
+    let up: Value = serde_json::from_str(&raw).expect("upload json");
+    assert_eq!(
+        up["filename"],
+        json!("spec.pdf"),
+        "unexpected upload metadata: {raw}"
+    );
+    assert_eq!(up["bytes"], json!(9), "unexpected byte count: {raw}");
+    let fid = up["id"].as_str().expect("file id").to_string();
+
+    let (status, raw) = raw_req(&gw, "GET", "/v1/files", "rich-files-1", "", "").await;
+    assert_eq!(status, 200, "list files failed: {raw}");
+    let list: Value = serde_json::from_str(&raw).expect("list json");
+    assert!(
+        list["data"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|f| f["id"] == json!(fid))),
+        "uploaded file missing from list: {raw}"
+    );
+
+    let (status, raw) = raw_req(
+        &gw,
+        "GET",
+        &format!("/v1/files/{fid}"),
+        "rich-files-1",
+        "",
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "get file by id failed: {raw}");
+    let fetched: Value = serde_json::from_str(&raw).expect("file json");
+    assert_eq!(fetched["id"], json!(fid), "unexpected file metadata: {raw}");
+
+    let (status, raw) = raw_req(
+        &gw,
+        "GET",
+        &format!("/v1/files/{fid}/content"),
+        "rich-files-1",
+        "",
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "file content fetch failed: {raw}");
+    assert_eq!(raw, "%PDF-1.4\n", "unexpected file content bytes: {raw:?}");
+
+    // Referencing the file by id in a chat request must forward it to the agent as an
+    // ACP resource block with the inferred mime type and stored blob.
+    let body = json!({
+        "model": "mock-model",
+        "stream": false,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "file", "file": {"file_id": fid}}
+            ]
+        }]
+    });
+    let (status, raw) = post_chat(&gw, "rich-files-1", &body).await;
+    assert_eq!(status, 200, "chat with file_id failed: {raw}");
+    assert!(
+        raw.contains("res=file:///spec.pdf|application/pdf|JVBERi0xLjQK"),
+        "expected resource echo with inferred mime and blob: {raw}"
+    );
+
+    let (status, raw) = raw_req(
+        &gw,
+        "DELETE",
+        &format!("/v1/files/{fid}"),
+        "rich-files-1",
+        "",
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "delete file failed: {raw}");
+    let del: Value = serde_json::from_str(&raw).expect("delete json");
+    assert_eq!(
+        del["deleted"],
+        json!(true),
+        "unexpected delete response: {raw}"
+    );
+
+    let (status, _) = raw_req(
+        &gw,
+        "GET",
+        &format!("/v1/files/{fid}"),
+        "rich-files-1",
+        "",
+        "",
+    )
+    .await;
+    assert_eq!(status, 404, "deleted file is still retrievable");
+
+    gw.sessions.shutdown_all().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_responses_live_streaming_and_crud() {
+    let root = std::env::temp_dir().join(format!(
+        "acpbox-e2e-features-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).expect("create shared home dir");
+
+    let gw = start_gateway(&home, MOCK_RICH_FEATURES_AGENT_PY, |_| {}).await;
+
+    let body = json!({
+        "model": "mock-model",
+        "stream": true,
+        "reasoning": {"effort": "medium"},
+        "input": "hello"
+    });
+    let (status, raw) = post_responses(&gw, "rich-resp-1", &body).await;
+    assert_eq!(status, 200, "responses stream failed: {raw}");
+
+    let events = sse_data(&raw);
+    assert!(
+        events.iter().any(|e| e["type"] == "response.created"),
+        "no response.created event: {raw}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "response.reasoning_summary_text.delta"
+                && e["delta"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("thinking-step"))),
+        "no reasoning delta carrying the thought text: {raw}"
+    );
+    let text_deltas: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "response.output_text.delta")
+        .collect();
+    assert!(
+        text_deltas.len() >= 2,
+        "expected at least two output_text.delta events, got {}: {raw}",
+        text_deltas.len()
+    );
+    let completed = events
+        .iter()
+        .find(|e| e["type"] == "response.completed")
+        .expect("no response.completed event");
+    let response = &completed["response"];
+    assert!(
+        response["output_text"]
+            .as_str()
+            .is_some_and(|t| t.contains("thought=medium")),
+        "completed output_text missing thought=medium: {raw}"
+    );
+    assert!(
+        response["output"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|o| o["type"] == "reasoning")),
+        "completed response missing a reasoning output item: {raw}"
+    );
+    let rid = response["id"].as_str().expect("response id").to_string();
+
+    let (status, raw) = raw_req(
+        &gw,
+        "GET",
+        &format!("/v1/responses/{rid}"),
+        "rich-resp-1",
+        "",
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "get response by id failed: {raw}");
+    let fetched: Value = serde_json::from_str(&raw).expect("response json");
+    assert_eq!(
+        fetched["id"],
+        json!(rid),
+        "unexpected stored response: {raw}"
+    );
+
+    let (status, raw) = raw_req(
+        &gw,
+        "DELETE",
+        &format!("/v1/responses/{rid}"),
+        "rich-resp-1",
+        "",
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "delete response failed: {raw}");
+    let del: Value = serde_json::from_str(&raw).expect("delete json");
+    assert_eq!(
+        del["deleted"],
+        json!(true),
+        "unexpected delete response: {raw}"
+    );
+
+    let (status, _) = raw_req(
+        &gw,
+        "GET",
+        &format!("/v1/responses/{rid}"),
+        "rich-resp-1",
+        "",
+        "",
+    )
+    .await;
+    assert_eq!(status, 404, "deleted response is still retrievable");
 
     gw.sessions.shutdown_all().await;
     std::fs::remove_dir_all(&root).ok();

@@ -5,6 +5,7 @@ pub mod acp;
 pub mod app;
 pub mod config;
 pub mod error;
+pub mod files;
 pub mod mcp;
 pub mod openai;
 pub mod prompt;

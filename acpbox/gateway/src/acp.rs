@@ -1,6 +1,6 @@
 //! Multiplexed async ACP agent subprocess client speaking JSON-RPC 2.0 over stdio.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -20,11 +20,25 @@ pub struct AgentCapabilities {
     pub session_close: bool,
     pub session_load: bool,
     pub session_resume: bool,
+    pub session_fork: bool,
+    pub session_list: bool,
+    pub session_additional_directories: bool,
+    pub auth_logout: bool,
+    pub prompt_image: bool,
+    pub prompt_audio: bool,
+    pub prompt_embedded_context: bool,
+    pub antigravity_system_prompt_append: bool,
+    pub antigravity_turn_usage: bool,
+    pub antigravity_tier: bool,
+    pub antigravity_auto_review: bool,
 }
 
 impl AgentCapabilities {
     pub fn from_init_result(result: &Value) -> Self {
-        let caps = result.get("agentCapabilities").unwrap_or(&Value::Null);
+        let caps = result
+            .get("agentCapabilities")
+            .or_else(|| result.get("agent_capabilities"))
+            .unwrap_or(&Value::Null);
         let mcp_http = caps
             .get("mcpCapabilities")
             .or_else(|| caps.get("mcp_capabilities"))
@@ -45,13 +59,97 @@ impl AgentCapabilities {
                 .unwrap_or(false)
             || session_caps.and_then(|sc| sc.get("load")).is_some();
         let session_resume = session_caps.and_then(|sc| sc.get("resume")).is_some();
+        let session_fork = session_caps.and_then(|sc| sc.get("fork")).is_some();
+        let session_list = session_caps.and_then(|sc| sc.get("list")).is_some();
+        let session_additional_directories = session_caps
+            .and_then(|sc| {
+                sc.get("additionalDirectories")
+                    .or_else(|| sc.get("additional_directories"))
+            })
+            .is_some();
+        let auth_logout = caps
+            .get("auth")
+            .or_else(|| result.get("auth"))
+            .and_then(|a| a.get("logout"))
+            .is_some();
+        let prompt_caps = caps
+            .get("promptCapabilities")
+            .or_else(|| caps.get("prompt_capabilities"));
+        let prompt_image = prompt_caps
+            .and_then(|p| p.get("image"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let prompt_audio = prompt_caps
+            .and_then(|p| p.get("audio"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let prompt_embedded_context = prompt_caps
+            .and_then(|p| {
+                p.get("embeddedContext")
+                    .or_else(|| p.get("embedded_context"))
+            })
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let antigravity = result
+            .get("_meta")
+            .and_then(|m| m.get("antigravity"))
+            .unwrap_or(&Value::Null);
+        let antigravity_system_prompt_append = antigravity
+            .get("systemPrompt")
+            .or_else(|| antigravity.get("system_prompt"))
+            .and_then(|sp| sp.get("append"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let antigravity_turn_usage = antigravity
+            .get("turnUsage")
+            .or_else(|| antigravity.get("turn_usage"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let antigravity_tier = antigravity
+            .get("tier")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let antigravity_auto_review = antigravity
+            .get("autoReview")
+            .or_else(|| antigravity.get("auto_review"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         Self {
             mcp_http,
             session_close,
             session_load,
             session_resume,
+            session_fork,
+            session_list,
+            session_additional_directories,
+            auth_logout,
+            prompt_image,
+            prompt_audio,
+            prompt_embedded_context,
+            antigravity_system_prompt_append,
+            antigravity_turn_usage,
+            antigravity_tier,
+            antigravity_auto_review,
         }
     }
+}
+
+const EFFORT_SUFFIXES: &[&str] = &[
+    "-xhigh", "-high", "-medium", "-low", "-minimal", "-none", "-max",
+];
+
+/// Strips a single trailing reasoning-effort suffix (case-insensitive) from a model id.
+/// Returns the original `model_id` if no recognized suffix is found or if stripping
+/// would leave an empty prefix.
+fn strip_reasoning_effort_suffix(model_id: &str) -> &str {
+    for suffix in EFFORT_SUFFIXES {
+        if model_id.len() > suffix.len()
+            && model_id[model_id.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        {
+            return &model_id[..model_id.len() - suffix.len()];
+        }
+    }
+    model_id
 }
 
 #[derive(Debug, Clone, Default)]
@@ -60,6 +158,9 @@ pub struct SessionMeta {
     pub config_model_id: Option<String>,
     pub config_model_values: Vec<String>,
     pub available_modes: Vec<String>,
+    pub thought_level_config_id: Option<String>,
+    pub thought_level_options: Vec<String>,
+    pub tier: Option<Value>,
 }
 
 impl SessionMeta {
@@ -68,6 +169,8 @@ impl SessionMeta {
         let mut config_model_id = None;
         let mut config_model_values = Vec::new();
         let mut available_modes = Vec::new();
+        let mut thought_level_config_id = None;
+        let mut thought_level_options = Vec::new();
 
         if let Some(arr) = result
             .get("models")
@@ -82,23 +185,38 @@ impl SessionMeta {
         }
 
         if let Some(opts) = result.get("configOptions").and_then(Value::as_array) {
+            let mut model_seen = false;
             for opt in opts {
-                let is_model = opt.get("category").and_then(Value::as_str) == Some("model")
-                    || opt.get("id").and_then(Value::as_str) == Some("model");
-                if !is_model {
-                    continue;
-                }
-                if let Some(id) = opt.get("id").and_then(Value::as_str) {
-                    config_model_id = Some(id.to_string());
-                }
-                if let Some(options) = opt.get("options").and_then(Value::as_array) {
-                    for choice in options {
-                        if let Some(v) = choice.get("value").and_then(Value::as_str) {
-                            config_model_values.push(v.to_string());
+                let opt_id = opt.get("id").and_then(Value::as_str);
+                let category = opt.get("category").and_then(Value::as_str);
+                let is_model = category == Some("model") || opt_id == Some("model");
+                let is_thought_level =
+                    category == Some("thought_level") || opt_id == Some("thought_level");
+                if is_model && !model_seen {
+                    model_seen = true;
+                    if let Some(id) = opt_id {
+                        config_model_id = Some(id.to_string());
+                    }
+                    if let Some(options) = opt.get("options").and_then(Value::as_array) {
+                        for choice in options {
+                            if let Some(v) = choice.get("value").and_then(Value::as_str) {
+                                config_model_values.push(v.to_string());
+                            }
                         }
                     }
                 }
-                break;
+                if is_thought_level && thought_level_config_id.is_none() {
+                    if let Some(id) = opt_id {
+                        thought_level_config_id = Some(id.to_string());
+                    }
+                    if let Some(options) = opt.get("options").and_then(Value::as_array) {
+                        for choice in options {
+                            if let Some(v) = choice.get("value").and_then(Value::as_str) {
+                                thought_level_options.push(v.to_string());
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -114,23 +232,48 @@ impl SessionMeta {
             }
         }
 
+        let tier = result
+            .get("_meta")
+            .and_then(|m| m.get("antigravity"))
+            .and_then(|a| a.get("tier"))
+            .cloned();
+
         Self {
             available_models,
             config_model_id,
             config_model_values,
             available_modes,
+            thought_level_config_id,
+            thought_level_options,
+            tier,
         }
     }
 
-    /// Best non-empty list of model identifiers exposed by the agent.
-    pub fn catalog_models(&self) -> &[String] {
-        if !self.available_models.is_empty() {
-            &self.available_models
-        } else if !self.config_model_values.is_empty() {
-            &self.config_model_values
+    /// Best non-empty list of model identifiers exposed by the agent,
+    /// with reasoning-effort suffixes stripped and duplicates removed.
+    pub fn catalog_models(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+
+        if !self.config_model_values.is_empty() {
+            for v in &self.config_model_values {
+                let stripped = strip_reasoning_effort_suffix(v).to_string();
+                if seen.insert(stripped.clone()) {
+                    out.push(stripped);
+                }
+            }
+        } else if !self.available_models.is_empty() {
+            for v in &self.available_models {
+                let stripped = strip_reasoning_effort_suffix(v).to_string();
+                if seen.insert(stripped.clone()) {
+                    out.push(stripped);
+                }
+            }
         } else {
-            &self.available_modes
+            return self.available_modes.clone();
         }
+
+        out
     }
 }
 
@@ -147,6 +290,7 @@ pub struct AcpUsage {
 #[derive(Debug, Clone)]
 pub enum AcpSessionUpdate {
     AgentMessageChunk(String),
+    AgentThoughtChunk(String),
     UsageUpdate {
         used: u64,
         size: u64,
@@ -344,10 +488,31 @@ impl AcpAgent {
         mcp_servers: Vec<Value>,
         timeout: Duration,
     ) -> Result<(String, SessionMeta, Value)> {
-        let params = json!({
+        self.session_new_with_options(mcp_servers, None, timeout)
+            .await
+    }
+
+    /// Like [`Self::session_new`], but optionally appends an Antigravity
+    /// system prompt via `session/new` `_meta.antigravity.systemPrompt.append`
+    /// when the agent advertises that capability.
+    pub async fn session_new_with_options(
+        &self,
+        mcp_servers: Vec<Value>,
+        system_prompt_append: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(String, SessionMeta, Value)> {
+        let mut params = json!({
             "cwd": self.workspace.to_string_lossy(),
             "mcpServers": mcp_servers,
         });
+        if self.capabilities.antigravity_system_prompt_append {
+            if let Some(text) = system_prompt_append
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            {
+                params["_meta"] = json!({"antigravity": {"systemPrompt": {"append": text}}});
+            }
+        }
         let result = self.request("session/new", params, timeout).await?;
         let sid = result
             .get("sessionId")
@@ -359,6 +524,36 @@ impl AcpAgent {
         }
         let meta = SessionMeta::from_new_result(&result);
         Ok((sid, meta, result))
+    }
+
+    /// Fork an existing session into a new one via `session/fork`.
+    pub async fn session_fork(
+        &self,
+        session_id: &str,
+        mcp_servers: Vec<Value>,
+        timeout: Duration,
+    ) -> Result<(String, SessionMeta)> {
+        let params = json!({
+            "sessionId": session_id,
+            "cwd": self.workspace.to_string_lossy(),
+            "mcpServers": mcp_servers,
+        });
+        let result = self.request("session/fork", params, timeout).await?;
+        let sid = result
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if sid.is_empty() {
+            return Err(anyhow!("session/fork did not return sessionId"));
+        }
+        let meta = SessionMeta::from_new_result(&result);
+        Ok((sid, meta))
+    }
+
+    /// List sessions known to the agent via `session/list`.
+    pub async fn session_list(&self, timeout: Duration) -> Result<Value> {
+        self.request("session/list", json!({}), timeout).await
     }
 
     pub async fn session_resume(
@@ -454,12 +649,8 @@ impl AcpAgent {
             return;
         }
 
-        let (method, params) = if meta.available_models.iter().any(|m| m == requested) {
-            (
-                "session/set_model",
-                json!({"sessionId": session_id, "modelId": requested}),
-            )
-        } else if let Some(cfg_id) = meta
+        // Priority 1: config option with exact value match (e.g. "gemini-4-neon").
+        let (method, params) = if let Some(cfg_id) = meta
             .config_model_id
             .as_deref()
             .filter(|_| meta.config_model_values.iter().any(|v| v == requested))
@@ -472,11 +663,36 @@ impl AcpAgent {
                     "value": requested,
                 }),
             )
+        // Priority 2: exact match in available_models (full tiered ID like
+        // "gemini-4-neon-medium") for backwards compatibility.
+        } else if meta.available_models.iter().any(|m| m == requested) {
+            (
+                "session/set_model",
+                json!({"sessionId": session_id, "modelId": requested}),
+            )
+        // Priority 3: try to find a tiered variant of `requested` in
+        // available_models (e.g. "gemini-4-neon-medium") for agents without
+        // configOptions.
+        } else if let Some(tiered) = meta.available_models.iter().find(|m| {
+            if m.len() <= requested.len() || !m.starts_with(requested) {
+                return false;
+            }
+            let suffix = &m[requested.len()..];
+            EFFORT_SUFFIXES
+                .iter()
+                .any(|s| suffix.eq_ignore_ascii_case(s))
+        }) {
+            (
+                "session/set_model",
+                json!({"sessionId": session_id, "modelId": tiered}),
+            )
+        // Priority 4: available_modes (e.g. "plan", "fast").
         } else if meta.available_modes.iter().any(|m| m == requested) {
             (
                 "session/set_mode",
                 json!({"sessionId": session_id, "modeId": requested}),
             )
+        // Fallback: best-effort set_model.
         } else {
             (
                 "session/set_model",
@@ -491,6 +707,73 @@ impl AcpAgent {
                 method,
                 error = %e,
                 "best-effort model selection returned an error"
+            );
+        }
+    }
+
+    /// Best-effort thought level (reasoning effort) selection via
+    /// `session/set_config_option`, mirroring [`Self::select_model`].
+    pub async fn select_thought_level(
+        &self,
+        session_id: &str,
+        meta: &SessionMeta,
+        effort: &str,
+        timeout: Duration,
+    ) {
+        let requested = effort.trim().to_lowercase();
+        if requested.is_empty() || requested == "default" || requested == "auto" {
+            return;
+        }
+        let Some(config_id) = meta.thought_level_config_id.as_deref() else {
+            return;
+        };
+
+        let value = if meta.thought_level_options.is_empty() {
+            requested.clone()
+        } else {
+            let has = |name: &str| {
+                meta.thought_level_options
+                    .iter()
+                    .any(|v| v.eq_ignore_ascii_case(name))
+            };
+            if let Some(v) = meta
+                .thought_level_options
+                .iter()
+                .find(|v| v.eq_ignore_ascii_case(&requested))
+            {
+                v.clone()
+            } else {
+                match requested.as_str() {
+                    "minimal" | "none" if has("low") => "low".to_string(),
+                    "max" | "extra" => {
+                        if has("xhigh") {
+                            "xhigh".to_string()
+                        } else if has("high") {
+                            "high".to_string()
+                        } else {
+                            requested.clone()
+                        }
+                    }
+                    "xhigh" if !has("xhigh") && has("high") => "high".to_string(),
+                    _ => requested.clone(),
+                }
+            }
+        };
+
+        let params = json!({
+            "sessionId": session_id,
+            "configId": config_id,
+            "value": value,
+        });
+        if let Err(e) = self
+            .request("session/set_config_option", params, timeout)
+            .await
+        {
+            tracing::warn!(
+                session_id,
+                effort,
+                error = %e,
+                "best-effort thought level selection returned an error"
             );
         }
     }
@@ -770,9 +1053,15 @@ fn parse_token_field(update: &Value, keys: &[&str]) -> Option<u64> {
 }
 
 pub fn parse_prompt_usage(result: &Value) -> Option<AcpUsage> {
+    let meta = result.get("_meta");
+    let antigravity = meta.and_then(|m| m.get("antigravity"));
     let usage = result
         .get("usage")
-        .or_else(|| result.get("_meta").and_then(|m| m.get("usage")))?;
+        .or_else(|| meta.and_then(|m| m.get("usage")))
+        .or_else(|| antigravity.and_then(|a| a.get("turnUsage")))
+        .or_else(|| antigravity.and_then(|a| a.get("turn_usage")))
+        .or_else(|| meta.and_then(|m| m.get("turnUsage")))
+        .or_else(|| meta.and_then(|m| m.get("turn_usage")))?;
 
     let input_tokens = get_opt_u64(
         usage,
@@ -836,6 +1125,15 @@ fn parse_session_update(update: &Value) -> AcpSessionUpdate {
             if content.get("type").and_then(Value::as_str) == Some("text") {
                 if let Some(text) = content.get("text").and_then(Value::as_str) {
                     return AcpSessionUpdate::AgentMessageChunk(text.to_string());
+                }
+            }
+            AcpSessionUpdate::Other(update.clone())
+        }
+        Some("agent_thought_chunk") => {
+            let content = update.get("content").unwrap_or(&Value::Null);
+            if content.get("type").and_then(Value::as_str) == Some("text") {
+                if let Some(text) = content.get("text").and_then(Value::as_str) {
+                    return AcpSessionUpdate::AgentThoughtChunk(text.to_string());
                 }
             }
             AcpSessionUpdate::Other(update.clone())
@@ -979,7 +1277,146 @@ mod tests {
             "modes": {"availableModes": [{"id": "default"}]},
         });
         let meta = SessionMeta::from_new_result(&new_res);
-        assert_eq!(meta.catalog_models(), &["gemini-4-carbon-medium"]);
+        assert_eq!(meta.catalog_models(), vec!["gemini-4-carbon"]);
+    }
+
+    #[test]
+    fn catalog_models_prefers_config_model_values_over_tiered_available_models() {
+        let meta = SessionMeta {
+            available_models: vec![
+                "gemini-4-neon-medium".into(),
+                "gemini-4-neon-high".into(),
+                "gemini-4-neon-low".into(),
+            ],
+            config_model_id: Some("model".into()),
+            config_model_values: vec!["gemini-4-neon".into(), "gemini-4-pro".into()],
+            available_modes: vec!["default".into()],
+            thought_level_config_id: None,
+            thought_level_options: vec![],
+            tier: None,
+        };
+        let models = meta.catalog_models();
+        assert_eq!(models, vec!["gemini-4-neon", "gemini-4-pro"]);
+    }
+
+    #[test]
+    fn catalog_models_strips_effort_suffixes_and_deduplicates_when_config_empty() {
+        let meta = SessionMeta {
+            available_models: vec![
+                "gemini-4-neon-medium".into(),
+                "gemini-4-neon-high".into(),
+                "gemini-4-neon-low".into(),
+                "gemini-4-neon".into(),
+                "gemini-pro-orchestrator-neon".into(),
+                "claude-sonnet-5-5-xhigh".into(),
+                "claude-sonnet-5-5-medium".into(),
+            ],
+            config_model_id: None,
+            config_model_values: vec![],
+            available_modes: vec!["default".into()],
+            thought_level_config_id: None,
+            thought_level_options: vec![],
+            tier: None,
+        };
+        let models = meta.catalog_models();
+        assert_eq!(
+            models,
+            vec![
+                "gemini-4-neon",
+                "gemini-pro-orchestrator-neon",
+                "claude-sonnet-5-5",
+            ]
+        );
+    }
+
+    #[test]
+    fn catalog_models_falls_back_to_available_modes_when_both_empty() {
+        let meta = SessionMeta {
+            available_models: vec![],
+            config_model_id: None,
+            config_model_values: vec![],
+            available_modes: vec!["default".into(), "plan".into()],
+            thought_level_config_id: None,
+            thought_level_options: vec![],
+            tier: None,
+        };
+        let models = meta.catalog_models();
+        assert_eq!(models, vec!["default", "plan"]);
+    }
+
+    #[test]
+    fn strip_reasoning_effort_suffix_removes_only_single_trailing_suffix() {
+        assert_eq!(
+            strip_reasoning_effort_suffix("gemini-4-neon-medium"),
+            "gemini-4-neon"
+        );
+        assert_eq!(
+            strip_reasoning_effort_suffix("gemini-4-neon-high"),
+            "gemini-4-neon"
+        );
+        assert_eq!(
+            strip_reasoning_effort_suffix("gemini-4-neon-low"),
+            "gemini-4-neon"
+        );
+        assert_eq!(
+            strip_reasoning_effort_suffix("gemini-4-neon-xhigh"),
+            "gemini-4-neon"
+        );
+        assert_eq!(
+            strip_reasoning_effort_suffix("gemini-4-neon-max"),
+            "gemini-4-neon"
+        );
+        assert_eq!(
+            strip_reasoning_effort_suffix("gemini-4-neon"),
+            "gemini-4-neon"
+        );
+        assert_eq!(
+            strip_reasoning_effort_suffix("gemini-pro-orchestrator-neon"),
+            "gemini-pro-orchestrator-neon"
+        );
+        assert_eq!(strip_reasoning_effort_suffix("-medium"), "-medium");
+        assert_eq!(
+            strip_reasoning_effort_suffix("gemini-4-neon-MEDIUM"),
+            "gemini-4-neon"
+        );
+    }
+
+    #[test]
+    fn parses_prompt_capabilities() {
+        let init = json!({
+            "agentCapabilities": {
+                "promptCapabilities": {
+                    "image": true,
+                    "audio": true,
+                    "embeddedContext": true,
+                }
+            }
+        });
+        let caps = AgentCapabilities::from_init_result(&init);
+        assert!(caps.prompt_image);
+        assert!(caps.prompt_audio);
+        assert!(caps.prompt_embedded_context);
+
+        // snake_case aliases for agent/prompt/embedded context keys
+        let init_snake = json!({
+            "agent_capabilities": {
+                "prompt_capabilities": {
+                    "image": true,
+                    "audio": true,
+                    "embedded_context": true,
+                }
+            }
+        });
+        let caps2 = AgentCapabilities::from_init_result(&init_snake);
+        assert!(caps2.prompt_image);
+        assert!(caps2.prompt_audio);
+        assert!(caps2.prompt_embedded_context);
+
+        let init_empty = json!({"agentCapabilities": {}});
+        let caps3 = AgentCapabilities::from_init_result(&init_empty);
+        assert!(!caps3.prompt_image);
+        assert!(!caps3.prompt_audio);
+        assert!(!caps3.prompt_embedded_context);
     }
 
     #[test]
@@ -1131,5 +1568,168 @@ mod tests {
         assert_eq!(parse_prompt_usage(&json!({"result": {}})), None);
         // empty usage object yields no signal -> None
         assert_eq!(parse_prompt_usage(&json!({"usage": {}})), None);
+    }
+
+    #[test]
+    fn parses_extended_and_antigravity_capabilities() {
+        let init = json!({
+            "agentCapabilities": {
+                "sessionCapabilities": {
+                    "fork": {},
+                    "list": {},
+                    "additionalDirectories": {},
+                },
+                "auth": {"logout": {}},
+            },
+            "_meta": {
+                "antigravity": {
+                    "systemPrompt": {"append": true},
+                    "turnUsage": true,
+                    "tier": true,
+                    "autoReview": true,
+                }
+            }
+        });
+        let caps = AgentCapabilities::from_init_result(&init);
+        assert!(caps.session_fork);
+        assert!(caps.session_list);
+        assert!(caps.session_additional_directories);
+        assert!(caps.auth_logout);
+        assert!(caps.antigravity_system_prompt_append);
+        assert!(caps.antigravity_turn_usage);
+        assert!(caps.antigravity_tier);
+        assert!(caps.antigravity_auto_review);
+
+        // snake_case aliases + top-level auth object
+        let init_snake = json!({
+            "agent_capabilities": {
+                "session_capabilities": {
+                    "fork": {},
+                    "list": {},
+                    "additional_directories": {},
+                },
+            },
+            "auth": {"logout": {}},
+            "_meta": {
+                "antigravity": {
+                    "system_prompt": {"append": true},
+                    "turn_usage": true,
+                    "auto_review": true,
+                }
+            }
+        });
+        let caps2 = AgentCapabilities::from_init_result(&init_snake);
+        assert!(caps2.session_fork);
+        assert!(caps2.session_list);
+        assert!(caps2.session_additional_directories);
+        assert!(caps2.auth_logout);
+        assert!(caps2.antigravity_system_prompt_append);
+        assert!(caps2.antigravity_turn_usage);
+        assert!(!caps2.antigravity_tier);
+        assert!(caps2.antigravity_auto_review);
+
+        let caps3 = AgentCapabilities::from_init_result(&json!({"agentCapabilities": {}}));
+        assert!(!caps3.session_fork);
+        assert!(!caps3.session_list);
+        assert!(!caps3.session_additional_directories);
+        assert!(!caps3.auth_logout);
+        assert!(!caps3.antigravity_system_prompt_append);
+        assert!(!caps3.antigravity_turn_usage);
+        assert!(!caps3.antigravity_tier);
+        assert!(!caps3.antigravity_auto_review);
+    }
+
+    #[test]
+    fn parses_thought_level_config_option_and_tier() {
+        let res = json!({
+            "sessionId": "abc",
+            "configOptions": [
+                {"id": "model", "category": "model", "options": [{"value": "gemini-4"}]},
+                {"id": "thought_level", "category": "thought_level", "options": [
+                    {"value": "low"}, {"value": "medium"}, {"value": "high"},
+                ]},
+            ],
+            "_meta": {"antigravity": {"tier": "pro"}},
+        });
+        let meta = SessionMeta::from_new_result(&res);
+        assert_eq!(meta.config_model_id.as_deref(), Some("model"));
+        assert_eq!(meta.config_model_values, vec!["gemini-4".to_string()]);
+        assert_eq!(
+            meta.thought_level_config_id.as_deref(),
+            Some("thought_level")
+        );
+        assert_eq!(
+            meta.thought_level_options,
+            vec!["low".to_string(), "medium".to_string(), "high".to_string()]
+        );
+        assert_eq!(meta.tier.as_ref(), Some(&json!("pro")));
+
+        // category-only thought_level option (no id) still records options
+        let res2 = json!({
+            "configOptions": [
+                {"category": "thought_level", "options": [{"value": "low"}, {"value": "high"}]},
+            ],
+        });
+        let meta2 = SessionMeta::from_new_result(&res2);
+        assert_eq!(meta2.thought_level_config_id, None);
+        assert_eq!(
+            meta2.thought_level_options,
+            vec!["low".to_string(), "high".to_string()]
+        );
+        assert_eq!(meta2.tier, None);
+    }
+
+    #[test]
+    fn parses_agent_thought_chunk() {
+        let update = json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "content": {"type": "text", "text": "thinking..."},
+        });
+        match parse_session_update(&update) {
+            AcpSessionUpdate::AgentThoughtChunk(text) => assert_eq!(text, "thinking..."),
+            other => panic!("expected AgentThoughtChunk, got {other:?}"),
+        }
+
+        // non-text thought content falls back to Other
+        let update2 = json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "content": {"type": "image"},
+        });
+        assert!(matches!(
+            parse_session_update(&update2),
+            AcpSessionUpdate::Other(_)
+        ));
+    }
+
+    #[test]
+    fn parses_prompt_usage_from_antigravity_turn_usage() {
+        let res = json!({
+            "_meta": {
+                "antigravity": {
+                    "turnUsage": {"inputTokens": 6, "outputTokens": 4},
+                }
+            }
+        });
+        let usage =
+            parse_prompt_usage(&res).expect("should parse from _meta.antigravity.turnUsage");
+        assert_eq!(usage.input_tokens, 6);
+        assert_eq!(usage.output_tokens, 4);
+        assert_eq!(usage.total_tokens, 10);
+
+        // snake_case alias at the _meta level
+        let res2 = json!({
+            "_meta": {"turn_usage": {"promptTokens": 2, "completion_tokens": 3}}
+        });
+        let usage2 = parse_prompt_usage(&res2).expect("should parse from _meta.turn_usage");
+        assert_eq!(usage2.input_tokens, 2);
+        assert_eq!(usage2.output_tokens, 3);
+
+        // explicit usage wins over turnUsage fallback
+        let res3 = json!({
+            "usage": {"inputTokens": 1},
+            "_meta": {"antigravity": {"turnUsage": {"inputTokens": 99}}},
+        });
+        let usage3 = parse_prompt_usage(&res3).expect("should parse explicit usage");
+        assert_eq!(usage3.input_tokens, 1);
     }
 }

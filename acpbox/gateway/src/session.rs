@@ -3,29 +3,33 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
-use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex, OwnedMutexGuard, RwLock as AsyncRwLock};
+use tokio::sync::{
+    broadcast, mpsc, oneshot, watch, Mutex as AsyncMutex, OwnedMutexGuard, RwLock as AsyncRwLock,
+};
 use tokio::task::JoinHandle;
 
-use crate::acp::{AcpAgent, AcpSessionUpdate, SessionMeta};
+use crate::acp::{AcpAgent, AcpSessionUpdate, AgentCapabilities, SessionMeta};
 use crate::config::AcpConfig;
 use crate::error::{quota_error_for_text, ApiError};
 use crate::mcp::{McpToolDef, McpToolResult, PendingToolCall, MCP_SERVER_NAME};
 use crate::openai::{ToolCallFunction, ToolCallItem, Usage};
 use crate::prompt::{
-    build_delta_acp_blocks, build_initial_acp_blocks, fingerprint_assistant_reply,
-    fingerprint_messages, NormalizedMessage,
+    build_delta_acp_blocks_with_options, build_initial_acp_blocks_with_options,
+    build_native_system_prompt, fingerprint_assistant_reply, fingerprint_messages,
+    NormalizedMessage, PromptAttachment,
 };
 use crate::session_store::{ArchivedSessionMeta, SessionStore};
 
 const PARALLEL_TOOL_COALESCE_WINDOW: Duration = Duration::from_millis(25);
 const PARALLEL_TOOL_COALESCE_MAX: Duration = Duration::from_millis(150);
+const MAX_RESPONSE_OBJECTS: usize = 256;
 
 fn resolve_base_home(acp_config: &AcpConfig) -> PathBuf {
     acp_config
@@ -342,6 +346,7 @@ impl Worker {
 
 pub enum PromptEvent {
     TextDelta(String),
+    ReasoningDelta(String),
     Usage(Usage),
     ToolCall(PendingToolCall),
     Finished(Result<String, String>),
@@ -446,6 +451,7 @@ pub enum StepResult {
     },
     Finished {
         text: String,
+        reasoning_text: String,
         stop_reason: String,
         usage: Usage,
     },
@@ -511,6 +517,8 @@ pub struct TurnInput<'a> {
     pub mcp_tools: Vec<McpToolDef>,
     pub tool_choice: Option<&'a Value>,
     pub parallel_tool_calls: Option<bool>,
+    pub reasoning_effort: Option<&'a str>,
+    pub response_format: Option<&'a Value>,
 }
 
 type ResponseHistoryEntry = (Option<String>, Vec<NormalizedMessage>);
@@ -526,6 +534,9 @@ pub struct SessionManager {
     sessions: StdRwLock<HashMap<String, Arc<SessionState>>>,
     call_to_session: StdRwLock<HashMap<String, String>>,
     responses_history: StdRwLock<HashMap<String, ResponseHistoryEntry>>,
+    responses_objects: AsyncMutex<HashMap<String, Value>>,
+    active_responses: AsyncMutex<HashMap<String, watch::Sender<bool>>>,
+    files: crate::files::FileStore,
     mcp_base_url: OnceLock<String>,
     session_ttl: Duration,
     turn_timeout: Duration,
@@ -569,6 +580,9 @@ impl SessionManager {
             sessions: StdRwLock::new(HashMap::new()),
             call_to_session: StdRwLock::new(HashMap::new()),
             responses_history: StdRwLock::new(HashMap::new()),
+            responses_objects: AsyncMutex::new(HashMap::new()),
+            active_responses: AsyncMutex::new(HashMap::new()),
+            files: crate::files::FileStore::new(),
             mcp_base_url: OnceLock::new(),
             session_ttl,
             turn_timeout,
@@ -613,6 +627,9 @@ impl SessionManager {
             sessions: StdRwLock::new(HashMap::new()),
             call_to_session: StdRwLock::new(HashMap::new()),
             responses_history: StdRwLock::new(HashMap::new()),
+            responses_objects: AsyncMutex::new(HashMap::new()),
+            active_responses: AsyncMutex::new(HashMap::new()),
+            files: crate::files::FileStore::new(),
             mcp_base_url: OnceLock::new(),
             session_ttl: Duration::from_secs(config.gateway.session_ttl_secs),
             turn_timeout: Duration::from_secs(config.gateway.turn_timeout_secs),
@@ -706,6 +723,51 @@ impl SessionManager {
             .read()
             .ok()
             .and_then(|map| map.get(previous_response_id).cloned())
+    }
+
+    pub fn files(&self) -> &crate::files::FileStore {
+        &self.files
+    }
+
+    pub async fn store_response_object(&self, id: String, body: Value) {
+        let mut map = self.responses_objects.lock().await;
+        if map.len() >= MAX_RESPONSE_OBJECTS {
+            if let Some(arbitrary_key) = map.keys().next().cloned() {
+                map.remove(&arbitrary_key);
+            }
+        }
+        map.insert(id, body);
+    }
+
+    pub async fn get_response_object(&self, id: &str) -> Option<Value> {
+        self.responses_objects.lock().await.get(id).cloned()
+    }
+
+    pub async fn delete_response(&self, id: &str) -> bool {
+        let had_object = self.responses_objects.lock().await.remove(id).is_some();
+        let had_history = self
+            .responses_history
+            .write()
+            .map(|mut map| map.remove(id).is_some())
+            .unwrap_or(false);
+        had_object || had_history
+    }
+
+    pub async fn register_active_response(&self, id: String) -> watch::Receiver<bool> {
+        let (tx, rx) = watch::channel(false);
+        self.active_responses.lock().await.insert(id, tx);
+        rx
+    }
+
+    pub async fn unregister_active_response(&self, id: &str) {
+        self.active_responses.lock().await.remove(id);
+    }
+
+    pub async fn cancel_active_response(&self, id: &str) -> bool {
+        match self.active_responses.lock().await.get(id) {
+            Some(tx) => tx.send(true).is_ok(),
+            None => false,
+        }
     }
 
     /// Called by `POST /mcp/{session_id}` when the ACP agent invokes `tools/call`.
@@ -804,17 +866,13 @@ impl SessionManager {
         if !self.sessions.read().unwrap().is_empty() {
             return true;
         }
-        self.workers
-            .read()
-            .unwrap()
-            .values()
-            .any(|worker| {
-                worker.active_sessions.load(Ordering::Acquire) > 0
-                    || match worker.turn_owner.try_lock() {
-                        Ok(guard) => guard.is_some(),
-                        Err(_) => true,
-                    }
-            })
+        self.workers.read().unwrap().values().any(|worker| {
+            worker.active_sessions.load(Ordering::Acquire) > 0
+                || match worker.turn_owner.try_lock() {
+                    Ok(guard) => guard.is_some(),
+                    Err(_) => true,
+                }
+        })
     }
 
     fn resolve_auto_update_command(&self) -> Option<Vec<String>> {
@@ -842,7 +900,8 @@ impl SessionManager {
         if cmd.is_empty() {
             return false;
         }
-        self.last_auto_update_ms.store(now_millis(), Ordering::Release);
+        self.last_auto_update_ms
+            .store(now_millis(), Ordering::Release);
         let workers: Vec<Arc<Worker>> = self.workers.read().unwrap().values().cloned().collect();
         for worker in &workers {
             worker.stop().await;
@@ -906,6 +965,14 @@ impl SessionManager {
         // 2. Check if an idle existing session matches the committed prefix and MCP tool definitions.
         if let Some(prepared) = self
             .try_continue_idle_session(&input, &incoming_fingerprints)
+            .await?
+        {
+            return Ok(prepared);
+        }
+
+        // 2a. No exact idle match: try forking a session that advertises `session/fork`.
+        if let Some(prepared) = self
+            .try_fork_idle_session(&input, &incoming_fingerprints)
             .await?
         {
             return Ok(prepared);
@@ -1011,12 +1078,14 @@ impl SessionManager {
             .iter()
             .any(|m| matches!(m, NormalizedMessage::User { .. }));
         let trailing_followup = if has_trailing_user {
+            warn_unsupported_attachments(session.agent.capabilities(), trailing_slice);
             Some(FollowupPrompt {
-                blocks: build_delta_acp_blocks(
+                blocks: build_delta_acp_blocks_with_options(
                     trailing_slice,
                     !input.mcp_tools.is_empty(),
                     input.tool_choice,
                     input.parallel_tool_calls,
+                    input.response_format,
                 ),
             })
         } else {
@@ -1094,6 +1163,10 @@ impl SessionManager {
 
             // Prefix matches! Switch model if changed and send only the delta messages.
             candidate.touch();
+            warn_unsupported_attachments(
+                candidate.agent.capabilities(),
+                &input.messages[committed_len..],
+            );
             if !input.mcp_tools.is_empty() {
                 candidate.worker.acquire_turn_slot(&candidate).await;
             }
@@ -1110,12 +1183,24 @@ impl SessionManager {
                     .await;
                 turn.current_model = input.model.to_string();
             }
+            if let Some(effort) = input.reasoning_effort {
+                let meta = candidate
+                    .acp_meta
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                candidate
+                    .agent
+                    .select_thought_level(&acp_sid, &meta, effort, Duration::from_secs(15))
+                    .await;
+            }
 
-            let delta_blocks = build_delta_acp_blocks(
+            let delta_blocks = build_delta_acp_blocks_with_options(
                 &input.messages[committed_len..],
                 !input.mcp_tools.is_empty(),
                 input.tool_choice,
                 input.parallel_tool_calls,
+                input.response_format,
             );
             turn.last_usage = Usage::default();
             spawn_prompt_on_session(&candidate, &mut turn, delta_blocks);
@@ -1124,6 +1209,171 @@ impl SessionManager {
             return Ok(Some(PreparedTurn {
                 sessions: Arc::clone(self),
                 session: candidate,
+                turn,
+                incoming_fingerprints: incoming_fingerprints.to_vec(),
+                trailing_followup: None,
+                step_timeout: self.turn_timeout,
+                guard,
+            }));
+        }
+
+        Ok(None)
+    }
+
+    /// Attempt to fork an idle session whose committed conversation is a strict prefix of the
+    /// incoming one when the agent advertises `session/fork`, so branched conversations do not
+    /// have to replay the full history. Any error falls through to fresh-session creation.
+    async fn try_fork_idle_session(
+        self: &Arc<Self>,
+        input: &TurnInput<'_>,
+        incoming_fingerprints: &[String],
+    ) -> Result<Option<PreparedTurn>, ApiError> {
+        if self.session_ttl.is_zero() {
+            return Ok(None);
+        }
+
+        let mut candidates: Vec<Arc<SessionState>> = self
+            .sessions
+            .read()
+            .map(|map| map.values().filter(|s| !s.is_closed()).cloned().collect())
+            .unwrap_or_default();
+
+        // Prefer matching explicit session_key first, then most recently active.
+        candidates.sort_by(|a, b| {
+            let a_key_match = input.session_key.is_some() && a.session_key == input.session_key;
+            let b_key_match = input.session_key.is_some() && b.session_key == input.session_key;
+            b_key_match
+                .cmp(&a_key_match)
+                .then_with(|| b.last_active_ms().cmp(&a.last_active_ms()))
+        });
+
+        for candidate in candidates {
+            if let Some(ref req_key) = input.session_key {
+                if candidate.session_key.as_ref().is_some_and(|k| k != req_key) {
+                    continue;
+                }
+            } else if candidate.session_key.is_some() {
+                continue;
+            }
+
+            if candidate.mcp_tools() != input.mcp_tools {
+                continue;
+            }
+            if !candidate.agent.capabilities().session_fork {
+                continue;
+            }
+            if candidate.agent.is_dead().await {
+                continue;
+            }
+
+            let (parent_committed, parent_model) = {
+                let Ok(parent_turn) = Arc::clone(&candidate.turn).try_lock_owned() else {
+                    continue;
+                };
+                if parent_turn.prompt_active || !parent_turn.inflight_calls.is_empty() {
+                    continue;
+                }
+                (
+                    parent_turn.committed_fingerprints.clone(),
+                    parent_turn.current_model.clone(),
+                )
+            };
+
+            let committed_len = parent_committed.len();
+            if committed_len == 0 || committed_len >= incoming_fingerprints.len() {
+                continue;
+            }
+            if incoming_fingerprints[..committed_len] != parent_committed[..] {
+                continue;
+            }
+
+            // Strict prefix only: the exact-continuation case is handled by step 2.
+            let parent_acp_sid = candidate.acp_session_id();
+            let (new_sid, new_meta) = match candidate
+                .agent
+                .session_fork(&parent_acp_sid, Vec::new(), self.turn_timeout)
+                .await
+            {
+                Ok(res) => res,
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to fork idle session; falling back to fresh session");
+                    return Ok(None);
+                }
+            };
+
+            let with_mcp_tools = !input.mcp_tools.is_empty();
+            let mcp_id = uuid::Uuid::new_v4().simple().to_string();
+            let (dummy_tx, dummy_rx) = mpsc::unbounded_channel();
+            drop(dummy_tx);
+
+            let session = Arc::new(SessionState {
+                mcp_id: mcp_id.clone(),
+                session_key: input.session_key.clone(),
+                worker: Arc::clone(&candidate.worker),
+                agent: Arc::clone(&candidate.agent),
+                acp_session_id: StdRwLock::new(new_sid.clone()),
+                acp_meta: StdRwLock::new(new_meta.clone()),
+                tools: StdRwLock::new(input.mcp_tools.clone()),
+                event_tx: StdMutex::new(None),
+                last_active_ms: AtomicU64::new(now_millis()),
+                closed: AtomicBool::new(false),
+                turn: Arc::new(AsyncMutex::new(SessionTurnState {
+                    current_model: parent_model,
+                    prompt_active: false,
+                    prompt_task: None,
+                    event_rx: dummy_rx,
+                    inflight_calls: HashMap::new(),
+                    committed_fingerprints: parent_committed,
+                    last_usage: Usage::default(),
+                })),
+            });
+
+            candidate.touch();
+            candidate
+                .worker
+                .active_sessions
+                .fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut map) = self.sessions.write() {
+                map.insert(mcp_id.clone(), Arc::clone(&session));
+            }
+
+            let mut turn = Arc::clone(&session.turn).lock_owned().await;
+            if with_mcp_tools {
+                candidate.worker.acquire_turn_slot(&session).await;
+            }
+            candidate.worker.remember_meta(&new_meta).await;
+
+            if !input.model.is_empty() && input.model != turn.current_model {
+                candidate
+                    .agent
+                    .select_model(&new_sid, &new_meta, input.model, Duration::from_secs(15))
+                    .await;
+                turn.current_model = input.model.to_string();
+            }
+            if let Some(effort) = input.reasoning_effort {
+                candidate
+                    .agent
+                    .select_thought_level(&new_sid, &new_meta, effort, Duration::from_secs(15))
+                    .await;
+            }
+            warn_unsupported_attachments(
+                candidate.agent.capabilities(),
+                &input.messages[committed_len..],
+            );
+
+            let delta_blocks = build_delta_acp_blocks_with_options(
+                &input.messages[committed_len..],
+                with_mcp_tools,
+                input.tool_choice,
+                input.parallel_tool_calls,
+                input.response_format,
+            );
+            spawn_prompt_on_session(&session, &mut turn, delta_blocks);
+
+            let guard = ActiveStepGuard::new(Arc::clone(self), mcp_id);
+            return Ok(Some(PreparedTurn {
+                sessions: Arc::clone(self),
+                session,
                 turn,
                 incoming_fingerprints: incoming_fingerprints.to_vec(),
                 trailing_followup: None,
@@ -1157,11 +1407,12 @@ impl SessionManager {
 
         let committed_len = meta.committed_fingerprints.len();
         let with_mcp_tools = !input.mcp_tools.is_empty();
-        let delta_blocks = build_delta_acp_blocks(
+        let delta_blocks = build_delta_acp_blocks_with_options(
             &input.messages[committed_len..],
             with_mcp_tools,
             input.tool_choice,
             input.parallel_tool_calls,
+            input.response_format,
         );
         if delta_blocks.is_empty() {
             self.session_store.restore_claim(meta);
@@ -1280,6 +1531,17 @@ impl SessionManager {
                 .await;
             turn.current_model = input.model.to_string();
         }
+        if let Some(effort) = input.reasoning_effort {
+            let meta2 = session
+                .acp_meta
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            agent
+                .select_thought_level(&sid, &meta2, effort, Duration::from_secs(15))
+                .await;
+        }
+        warn_unsupported_attachments(agent.capabilities(), &input.messages[committed_len..]);
 
         spawn_prompt_on_session(&session, &mut turn, delta_blocks);
 
@@ -1308,6 +1570,19 @@ impl SessionManager {
             .ensure_agent()
             .await
             .map_err(|e| ApiError::server_error(format!("failed to start ACP worker: {e}")))?;
+
+        let use_native_sys = agent.capabilities().antigravity_system_prompt_append;
+        let sys_append = if use_native_sys {
+            build_native_system_prompt(
+                &input.messages,
+                !input.mcp_tools.is_empty(),
+                input.tool_choice,
+                input.parallel_tool_calls,
+                input.response_format,
+            )
+        } else {
+            None
+        };
 
         let mcp_id = uuid::Uuid::new_v4().simple().to_string();
         let with_mcp_tools = !input.mcp_tools.is_empty();
@@ -1350,7 +1625,10 @@ impl SessionManager {
             worker.acquire_turn_slot(&session).await;
         }
 
-        let (acp_sid, meta, _) = match agent.session_new(Vec::new(), self.turn_timeout).await {
+        let (acp_sid, meta, _) = match agent
+            .session_new_with_options(Vec::new(), sys_append.as_deref(), self.turn_timeout)
+            .await
+        {
             Ok(res) => res,
             Err(e) => {
                 drop(turn);
@@ -1370,12 +1648,20 @@ impl SessionManager {
         agent
             .select_model(&acp_sid, &meta, input.model, Duration::from_secs(15))
             .await;
+        if let Some(effort) = input.reasoning_effort {
+            agent
+                .select_thought_level(&acp_sid, &meta, effort, Duration::from_secs(15))
+                .await;
+        }
+        warn_unsupported_attachments(agent.capabilities(), &input.messages);
 
-        let initial_blocks = build_initial_acp_blocks(
+        let initial_blocks = build_initial_acp_blocks_with_options(
             &input.messages,
             with_mcp_tools,
             input.tool_choice,
             input.parallel_tool_calls,
+            input.response_format,
+            use_native_sys && sys_append.is_some(),
         );
         spawn_prompt_on_session(&session, &mut turn, initial_blocks);
 
@@ -1431,7 +1717,8 @@ impl SessionManager {
             }
         };
         if let Some(id) = victim_id {
-            self.close_and_remove_session_with_archive(&id, true, true).await;
+            self.close_and_remove_session_with_archive(&id, true, true)
+                .await;
         }
     }
 
@@ -1515,7 +1802,8 @@ impl SessionManager {
         if let Some(meta) = archive_meta {
             let store = Arc::clone(&self.session_store);
             let worker_home = session.worker.effective_home();
-            match tokio::task::spawn_blocking(move || store.archive_sync(meta, &worker_home)).await {
+            match tokio::task::spawn_blocking(move || store.archive_sync(meta, &worker_home)).await
+            {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => tracing::warn!(error=%e, "failed to archive session"),
                 Err(e) => tracing::warn!(error=%e, "archive task failed"),
@@ -1532,7 +1820,8 @@ impl SessionManager {
             .map(|m| m.keys().cloned().collect())
             .unwrap_or_default();
         for id in ids {
-            self.close_and_remove_session_with_archive(&id, true, true).await;
+            self.close_and_remove_session_with_archive(&id, true, true)
+                .await;
         }
         for w in self.workers() {
             w.stop().await;
@@ -1575,7 +1864,8 @@ impl SessionManager {
                     .unwrap_or_default();
                 for id in expired {
                     tracing::debug!(mcp_session = %id, "reaping expired session");
-                    mgr.close_and_remove_session_with_archive(&id, true, true).await;
+                    mgr.close_and_remove_session_with_archive(&id, true, true)
+                        .await;
                 }
 
                 // Prune archives older than a week or beyond capacity (best effort).
@@ -1644,7 +1934,13 @@ fn usage_from_update(
 ) -> Usage {
     let prompt_tokens = input_tokens.unwrap_or(0);
     let completion_tokens = output_tokens.unwrap_or(0);
-    let total_tokens = total_tokens.filter(|&v| v > 0).unwrap_or_else(|| if used > 0 { used } else { prompt_tokens.saturating_add(completion_tokens) });
+    let total_tokens = total_tokens.filter(|&v| v > 0).unwrap_or_else(|| {
+        if used > 0 {
+            used
+        } else {
+            prompt_tokens.saturating_add(completion_tokens)
+        }
+    });
     Usage {
         prompt_tokens,
         completion_tokens,
@@ -1700,6 +1996,11 @@ fn spawn_prompt_on_session(
                         }
                         Some(AcpSessionUpdate::UsageUpdate { used, size, input_tokens, output_tokens, total_tokens }) => {
                             let _ = event_tx.send(PromptEvent::Usage(usage_from_update(used, size, input_tokens, output_tokens, total_tokens)));
+                        }
+                        Some(AcpSessionUpdate::AgentThoughtChunk(text)) => {
+                            if !text.is_empty() {
+                                let _ = event_tx.send(PromptEvent::ReasoningDelta(text));
+                            }
                         }
                         Some(AcpSessionUpdate::Other(_)) => {}
                         None => {
@@ -1768,12 +2069,50 @@ pub fn classify_agent_error(msg: &str) -> ApiError {
     ApiError::server_error(msg.to_string())
 }
 
+/// Warn when the request carries attachments the ACP agent cannot accept.
+fn warn_unsupported_attachments(caps: &AgentCapabilities, messages: &[NormalizedMessage]) {
+    let mut image_count = 0usize;
+    let mut audio_count = 0usize;
+    let mut file_count = 0usize;
+    for msg in messages {
+        if let NormalizedMessage::User { attachments, .. } = msg {
+            for attachment in attachments {
+                match attachment {
+                    PromptAttachment::Image { .. } => image_count += 1,
+                    PromptAttachment::Audio { .. } => audio_count += 1,
+                    PromptAttachment::File { .. } => file_count += 1,
+                    PromptAttachment::ResourceLink { .. } | PromptAttachment::FileRef { .. } => {}
+                }
+            }
+        }
+    }
+    if image_count > 0 && !caps.prompt_image {
+        tracing::warn!(
+            count = image_count,
+            "agent does not advertise promptImage capability; dropping image attachments"
+        );
+    }
+    if audio_count > 0 && !caps.prompt_audio {
+        tracing::warn!(
+            count = audio_count,
+            "agent does not advertise promptAudio capability; dropping audio attachments"
+        );
+    }
+    if file_count > 0 && !caps.prompt_embedded_context {
+        tracing::warn!(
+            count = file_count,
+            "agent does not advertise promptEmbeddedContext capability; dropping file attachments"
+        );
+    }
+}
+
 // ---------- Step Execution (Non-Streaming & Streaming Helpers) ----------
 
 impl PreparedTurn {
     /// Collect a complete step (`StepResult::ToolCalls` or `StepResult::Finished`) for non-streaming endpoints.
     pub async fn collect_step(mut self) -> Result<StepResult, ApiError> {
         let mut text = String::new();
+        let mut reasoning_text = String::new();
         let deadline = Instant::now() + self.step_timeout;
 
         loop {
@@ -1800,6 +2139,9 @@ impl PreparedTurn {
                 PromptEvent::TextDelta(chunk) => {
                     text.push_str(&chunk);
                 }
+                PromptEvent::ReasoningDelta(chunk) => {
+                    reasoning_text.push_str(&chunk);
+                }
                 PromptEvent::Usage(u) => {
                     self.turn.last_usage.merge(u);
                 }
@@ -1817,6 +2159,7 @@ impl PreparedTurn {
                     if let Some(followup) = self.trailing_followup.take() {
                         spawn_prompt_on_session(&self.session, &mut self.turn, followup.blocks);
                         text.clear();
+                        reasoning_text.clear();
                         continue;
                     }
                     if let Some(quota_err) = quota_error_for_text(&text) {
@@ -1827,6 +2170,7 @@ impl PreparedTurn {
                     self.finish_prompt_cleanup(Some(&text)).await;
                     return Ok(StepResult::Finished {
                         text,
+                        reasoning_text,
                         stop_reason,
                         usage,
                     });
@@ -1863,6 +2207,7 @@ impl PreparedTurn {
                 Ok(Some(PromptEvent::TextDelta(chunk))) => {
                     text_acc.push_str(&chunk);
                 }
+                Ok(Some(PromptEvent::ReasoningDelta(_))) => {}
                 Ok(Some(PromptEvent::Usage(u))) => {
                     self.turn.last_usage.merge(u);
                 }
@@ -1918,7 +2263,12 @@ impl PreparedTurn {
                 let meta = ArchivedSessionMeta {
                     acp_session_id: acp_sid,
                     session_key: self.session.session_key.clone(),
-                    tools: self.session.tools.read().map(|g| g.clone()).unwrap_or_default(),
+                    tools: self
+                        .session
+                        .tools
+                        .read()
+                        .map(|g| g.clone())
+                        .unwrap_or_default(),
                     committed_fingerprints: self.turn.committed_fingerprints.clone(),
                     current_model: self.turn.current_model.clone(),
                     cwd: self.sessions.acp_config.workspace.clone(),
@@ -1928,7 +2278,11 @@ impl PreparedTurn {
                 let store = Arc::clone(&self.sessions.session_store);
                 let worker_home = self.session.worker.effective_home();
                 tokio::spawn(async move {
-                    match tokio::task::spawn_blocking(move || store.archive_sync(meta, &worker_home)).await {
+                    match tokio::task::spawn_blocking(move || {
+                        store.archive_sync(meta, &worker_home)
+                    })
+                    .await
+                    {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => tracing::warn!(error=%e, "failed to archive session"),
                         Err(e) => tracing::warn!(error=%e, "archive task failed"),

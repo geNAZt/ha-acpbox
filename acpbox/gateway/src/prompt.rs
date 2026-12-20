@@ -4,15 +4,40 @@
 use serde_json::{json, Value};
 
 use crate::mcp::{
-    forced_tool_name, is_tool_choice_none, is_tool_choice_required, normalize_tool_arguments,
-    parse_data_url, McpToolResult, MCP_SERVER_NAME,
+    audio_format_to_mime, forced_tool_name, infer_mime_type_from_filename, is_tool_choice_none,
+    is_tool_choice_required, normalize_tool_arguments, parse_data_url, sanitize_resource_uri,
+    McpToolResult, MCP_SERVER_NAME,
 };
 use crate::openai::{ToolCallFunction, ToolCallItem};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImageBlock {
-    pub mime_type: String,
-    pub base64_data: String,
+pub enum PromptAttachment {
+    Image {
+        mime_type: String,
+        base64_data: String,
+    },
+    Audio {
+        mime_type: String,
+        base64_data: String,
+    },
+    File {
+        filename: String,
+        mime_type: String,
+        base64_data: String,
+    },
+    /// Remote file referenced by an `http(s)` URL; rendered to the agent as
+    /// an ACP `resource_link` content block instead of an inline blob.
+    ResourceLink {
+        uri: String,
+        name: String,
+        mime_type: Option<String>,
+    },
+    /// File referenced by an OpenAI `file_id`; resolved against the
+    /// [`crate::files::FileStore`] before being sent to the agent.
+    FileRef {
+        file_id: String,
+        filename: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,7 +45,7 @@ pub enum NormalizedMessage {
     System(String),
     User {
         text: String,
-        images: Vec<ImageBlock>,
+        attachments: Vec<PromptAttachment>,
     },
     Assistant {
         text: String,
@@ -60,7 +85,7 @@ pub fn normalize_responses_input(
         Some(Value::String(s)) => {
             out.push(NormalizedMessage::User {
                 text: s.clone(),
-                images: Vec::new(),
+                attachments: Vec::new(),
             });
         }
         Some(Value::Array(items)) => {
@@ -80,7 +105,7 @@ pub fn normalize_responses_input(
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
                         let result = McpToolResult::from_openai_content(output_val, is_error);
-                        let text_summary = extract_text_and_images(output_val).0;
+                        let text_summary = extract_text_and_attachments(output_val).0;
                         out.push(NormalizedMessage::Tool {
                             tool_call_id: call_id,
                             name: item.get("name").and_then(Value::as_str).map(String::from),
@@ -114,9 +139,17 @@ pub fn normalize_responses_input(
                         if let Some(t) = item.get("text").and_then(Value::as_str) {
                             out.push(NormalizedMessage::User {
                                 text: t.to_string(),
-                                images: Vec::new(),
+                                attachments: Vec::new(),
                             });
                         }
+                    }
+                    // Top-level Responses API attachment items: extract them so
+                    // embedded blobs survive instead of falling through to the
+                    // JSON-string fallback.
+                    "input_image" | "input_file" | "file" | "input_audio" => {
+                        let (text, attachments) =
+                            extract_text_and_attachments(Some(&Value::Array(vec![item.clone()])));
+                        out.push(NormalizedMessage::User { text, attachments });
                     }
                     _ => {
                         if let Some(norm) = normalize_single_message(item) {
@@ -124,7 +157,7 @@ pub fn normalize_responses_input(
                         } else {
                             out.push(NormalizedMessage::User {
                                 text: item.to_string(),
-                                images: Vec::new(),
+                                attachments: Vec::new(),
                             });
                         }
                     }
@@ -134,7 +167,7 @@ pub fn normalize_responses_input(
         Some(other) => {
             out.push(NormalizedMessage::User {
                 text: other.to_string(),
-                images: Vec::new(),
+                attachments: Vec::new(),
             });
         }
     }
@@ -146,15 +179,15 @@ fn normalize_single_message(msg: &Value) -> Option<NormalizedMessage> {
     let role = msg.get("role").and_then(Value::as_str)?;
     match role {
         "system" | "developer" => {
-            let (text, _) = extract_text_and_images(msg.get("content"));
+            let (text, _) = extract_text_and_attachments(msg.get("content"));
             Some(NormalizedMessage::System(text))
         }
         "user" => {
-            let (text, images) = extract_text_and_images(msg.get("content"));
-            Some(NormalizedMessage::User { text, images })
+            let (text, attachments) = extract_text_and_attachments(msg.get("content"));
+            Some(NormalizedMessage::User { text, attachments })
         }
         "assistant" => {
-            let (text, _) = extract_text_and_images(msg.get("content"));
+            let (text, _) = extract_text_and_attachments(msg.get("content"));
             let mut tool_calls = Vec::new();
             if let Some(arr) = msg.get("tool_calls").and_then(Value::as_array) {
                 for tc in arr {
@@ -205,7 +238,7 @@ fn normalize_single_message(msg: &Value) -> Option<NormalizedMessage> {
                 .unwrap_or(false);
             let content = msg.get("content");
             let result = McpToolResult::from_openai_content(content, is_error);
-            let (text_summary, _) = extract_text_and_images(content);
+            let (text_summary, _) = extract_text_and_attachments(content);
             Some(NormalizedMessage::Tool {
                 tool_call_id,
                 name,
@@ -214,22 +247,22 @@ fn normalize_single_message(msg: &Value) -> Option<NormalizedMessage> {
             })
         }
         other => {
-            let (text, images) = extract_text_and_images(msg.get("content"));
+            let (text, attachments) = extract_text_and_attachments(msg.get("content"));
             Some(NormalizedMessage::User {
                 text: format!("[{other}] {text}"),
-                images,
+                attachments,
             })
         }
     }
 }
 
-fn extract_text_and_images(content: Option<&Value>) -> (String, Vec<ImageBlock>) {
+fn extract_text_and_attachments(content: Option<&Value>) -> (String, Vec<PromptAttachment>) {
     match content {
         None | Some(Value::Null) => (String::new(), Vec::new()),
         Some(Value::String(s)) => (s.clone(), Vec::new()),
         Some(Value::Array(items)) => {
             let mut texts = Vec::new();
-            let mut images = Vec::new();
+            let mut attachments = Vec::new();
             for item in items {
                 let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
                 match kind {
@@ -245,12 +278,128 @@ fn extract_text_and_images(content: Option<&Value>) -> (String, Vec<ImageBlock>)
                             .and_then(Value::as_str)
                             .or_else(|| item.get("image_url").and_then(Value::as_str));
                         if let Some((mime_type, base64_data)) = url.and_then(parse_data_url) {
-                            images.push(ImageBlock {
+                            attachments.push(PromptAttachment::Image {
                                 mime_type,
                                 base64_data,
                             });
                         } else if let Some(u) = url {
-                            texts.push(format!("[image: {u}]"));
+                            if is_http_url(u) {
+                                attachments.push(PromptAttachment::ResourceLink {
+                                    uri: u.to_string(),
+                                    name: url_basename(u),
+                                    mime_type: Some(infer_mime_type_from_filename(u).to_string())
+                                        .filter(|m| m != "application/octet-stream"),
+                                });
+                            } else {
+                                texts.push(format!("[image: {u}]"));
+                            }
+                        }
+                    }
+                    "file" | "input_file" => {
+                        let file_obj = item.get("file").filter(|v| v.is_object()).unwrap_or(item);
+                        let filename = file_obj
+                            .get("filename")
+                            .or_else(|| file_obj.get("name"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let file_data = file_obj
+                            .get("file_data")
+                            .or_else(|| file_obj.get("data"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if let Some(fd) = file_data {
+                            if let Some((mut mime, b64)) = parse_data_url(fd) {
+                                if mime == "application/octet-stream" {
+                                    if let Some(name) = filename {
+                                        mime = infer_mime_type_from_filename(name).to_string();
+                                    }
+                                }
+                                let name = filename
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| default_filename_for_mime(&mime));
+                                attachments.push(PromptAttachment::File {
+                                    filename: name,
+                                    mime_type: mime,
+                                    base64_data: b64,
+                                });
+                            } else {
+                                let name = filename.unwrap_or("attachment").to_string();
+                                let mime = infer_mime_type_from_filename(&name).to_string();
+                                attachments.push(PromptAttachment::File {
+                                    filename: name,
+                                    mime_type: mime,
+                                    base64_data: fd.to_string(),
+                                });
+                            }
+                        } else {
+                            let file_url = file_obj
+                                .get("file_url")
+                                .or_else(|| file_obj.get("url"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            let file_id = file_obj
+                                .get("file_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            match (filename, file_url, file_id) {
+                                (_, Some(u), _) if is_http_url(u) => {
+                                    let name = filename
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| url_basename(u));
+                                    attachments.push(PromptAttachment::ResourceLink {
+                                        uri: u.to_string(),
+                                        name: name.clone(),
+                                        mime_type: Some(
+                                            infer_mime_type_from_filename(&name).to_string(),
+                                        )
+                                        .filter(|m| m != "application/octet-stream"),
+                                    });
+                                }
+                                (Some(name), Some(u), _) => {
+                                    texts.push(format!("[file: {name} ({u})]"))
+                                }
+                                (_, None, Some(id)) => {
+                                    attachments.push(PromptAttachment::FileRef {
+                                        file_id: id.to_string(),
+                                        filename: filename.map(str::to_string),
+                                    });
+                                }
+                                (Some(name), None, None) => texts.push(format!("[file: {name}]")),
+                                _ => texts.push("[file]".to_string()),
+                            }
+                        }
+                    }
+                    "input_audio" => {
+                        let audio_obj = item
+                            .get("input_audio")
+                            .filter(|v| v.is_object())
+                            .unwrap_or(item);
+                        let data = audio_obj
+                            .get("data")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if let Some(d) = data {
+                            let (mime_type, base64_data) =
+                                if let Some((mime, b64)) = parse_data_url(d) {
+                                    (mime, b64)
+                                } else {
+                                    let format = audio_obj
+                                        .get("format")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("wav");
+                                    (audio_format_to_mime(format), d.to_string())
+                                };
+                            attachments.push(PromptAttachment::Audio {
+                                mime_type,
+                                base64_data,
+                            });
+                        } else {
+                            texts.push("[input_audio]".to_string());
                         }
                     }
                     _ => {
@@ -265,9 +414,37 @@ fn extract_text_and_images(content: Option<&Value>) -> (String, Vec<ImageBlock>)
                     }
                 }
             }
-            (texts.join("\n"), images)
+            (texts.join("\n"), attachments)
         }
         Some(other) => (other.to_string(), Vec::new()),
+    }
+}
+
+/// Fallback filename for an attachment with no caller-provided name.
+fn default_filename_for_mime(mime: &str) -> String {
+    match mime {
+        "application/pdf" => "attachment.pdf".to_string(),
+        _ => "attachment".to_string(),
+    }
+}
+
+fn is_http_url(s: &str) -> bool {
+    s.starts_with("http://") || s.starts_with("https://")
+}
+
+/// Last path segment of a URL (query/fragment stripped), used as the display
+/// name for remote resource links.
+fn url_basename(url: &str) -> String {
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    let last = without_query
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
+    if last.is_empty() {
+        "attachment".to_string()
+    } else {
+        last.to_string()
     }
 }
 
@@ -276,8 +453,32 @@ fn extract_text_and_images(content: Option<&Value>) -> (String, Vec<ImageBlock>)
 pub fn fingerprint_message(msg: &NormalizedMessage) -> String {
     match msg {
         NormalizedMessage::System(s) => format!("sys:{}", s.trim()),
-        NormalizedMessage::User { text, images } => {
-            format!("usr:{}:img={}", text.trim(), images.len())
+        NormalizedMessage::User { text, attachments } => {
+            let images = attachments
+                .iter()
+                .filter(|a| matches!(a, PromptAttachment::Image { .. }))
+                .count();
+            let audio = attachments
+                .iter()
+                .filter(|a| matches!(a, PromptAttachment::Audio { .. }))
+                .count();
+            let files = attachments
+                .iter()
+                .filter(|a| matches!(a, PromptAttachment::File { .. }))
+                .count();
+            let links = attachments
+                .iter()
+                .filter(|a| matches!(a, PromptAttachment::ResourceLink { .. }))
+                .count();
+            let refs = attachments
+                .iter()
+                .filter(|a| matches!(a, PromptAttachment::FileRef { .. }))
+                .count();
+            format!(
+                "usr:{}:att={}:img={images}:aud={audio}:file={files}:link={links}:ref={refs}",
+                text.trim(),
+                attachments.len()
+            )
         }
         NormalizedMessage::Assistant { text, tool_calls } => {
             let tcs: Vec<String> = tool_calls
@@ -311,12 +512,81 @@ fn text_block(text: impl Into<String>) -> Value {
     json!({"type": "text", "text": text.into()})
 }
 
-fn image_block(img: &ImageBlock) -> Value {
-    json!({
-        "type": "image",
-        "mimeType": img.mime_type,
-        "data": img.base64_data,
-    })
+fn attachment_block(att: &PromptAttachment) -> Value {
+    match att {
+        PromptAttachment::Image {
+            mime_type,
+            base64_data,
+        } => json!({
+            "type": "image",
+            "mimeType": mime_type,
+            "data": base64_data,
+        }),
+        PromptAttachment::Audio {
+            mime_type,
+            base64_data,
+        } => json!({
+            "type": "audio",
+            "mimeType": mime_type,
+            "data": base64_data,
+        }),
+        PromptAttachment::File {
+            filename,
+            mime_type,
+            base64_data,
+        } => json!({
+            "type": "resource",
+            "resource": {
+                "uri": sanitize_resource_uri(filename),
+                "mimeType": mime_type,
+                "blob": base64_data,
+            },
+        }),
+        PromptAttachment::ResourceLink {
+            uri,
+            name,
+            mime_type,
+        } => {
+            let mut block = json!({
+                "type": "resource_link",
+                "uri": uri,
+                "name": name,
+            });
+            if let Some(m) = mime_type {
+                block["mimeType"] = json!(m);
+            }
+            block
+        }
+        // Unresolved file references degrade to a readable text note.
+        PromptAttachment::FileRef { file_id, filename } => text_block(format!(
+            "[file: {}]",
+            filename.as_deref().unwrap_or(file_id)
+        )),
+    }
+}
+
+/// Resolve [`PromptAttachment::FileRef`] entries against the uploaded-file
+/// store. FileRefs without a stored file are left untouched and render as a
+/// readable text note.
+pub fn resolve_file_references(
+    messages: &mut [NormalizedMessage],
+    files: &crate::files::FileStore,
+) {
+    for msg in messages {
+        if let NormalizedMessage::User { attachments, .. } = msg {
+            for att in attachments.iter_mut() {
+                if let PromptAttachment::FileRef { file_id, filename } = att {
+                    if let Some(stored) = files.get(file_id) {
+                        *att = PromptAttachment::File {
+                            filename: filename.clone().unwrap_or(stored.filename),
+                            mime_type: stored.mime_type,
+                            base64_data: stored.base64_data,
+                        };
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn build_mcp_directive(
@@ -357,19 +627,122 @@ fn build_mcp_directive(
     Some(lines.join("\n"))
 }
 
+/// Render a `response_format` directive (`json_object` / `json_schema`) into
+/// an instruction string for the agent. Returns `None` for `"text"`, `null`,
+/// or anything unrecognized.
+pub fn render_response_format_directive(response_format: Option<&Value>) -> Option<String> {
+    let rf = response_format?;
+    match rf.get("type").and_then(Value::as_str).map(str::trim) {
+        Some("json_object") => Some(
+            "Respond with ONLY a single valid JSON object. Do not wrap the response in \
+             markdown code fences, and do not include any prose, explanations, or text \
+             outside the JSON object."
+                .to_string(),
+        ),
+        Some("json_schema") => {
+            // Chat Completions shape: {"type": "json_schema", "json_schema": {...}}
+            // Responses API `text.format` shape: {"type": "json_schema", ...flat...}
+            let inner = rf
+                .get("json_schema")
+                .filter(|v| v.is_object())
+                .unwrap_or(rf);
+            let name = inner
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let description = inner
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut lines = vec![
+                "Respond with ONLY valid JSON that strictly matches the following JSON \
+                 schema. Output the JSON directly (pretty-printed or compact is fine) \
+                 without markdown code fences, prose, or any other text."
+                    .to_string(),
+            ];
+            if let Some(n) = name {
+                lines.push(format!("Schema name: {n}"));
+            }
+            if let Some(d) = description {
+                lines.push(format!("Schema description: {d}"));
+            }
+            if let Some(schema) = inner.get("schema") {
+                lines.push(format!("JSON schema:\n{schema}"));
+            }
+            Some(lines.join("\n"))
+        }
+        _ => None,
+    }
+}
+
+/// Short human-readable notes for attachments, e.g. for history transcripts.
+fn summarize_attachments(attachments: &[PromptAttachment]) -> Vec<String> {
+    let mut notes = Vec::new();
+    let images = attachments
+        .iter()
+        .filter(|a| matches!(a, PromptAttachment::Image { .. }))
+        .count();
+    if images > 0 {
+        notes.push(format!("[attached {images} image(s)]"));
+    }
+    let files: Vec<&str> = attachments
+        .iter()
+        .filter_map(|a| match a {
+            PromptAttachment::File { filename, .. } => Some(filename.as_str()),
+            _ => None,
+        })
+        .collect();
+    if !files.is_empty() {
+        notes.push(format!("[attached file(s): {}]", files.join(", ")));
+    }
+    let links: Vec<&str> = attachments
+        .iter()
+        .filter_map(|a| match a {
+            PromptAttachment::ResourceLink { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    if !links.is_empty() {
+        notes.push(format!("[linked resource(s): {}]", links.join(", ")));
+    }
+    let refs: Vec<String> = attachments
+        .iter()
+        .filter_map(|a| match a {
+            PromptAttachment::FileRef { file_id, filename } => {
+                Some(filename.clone().unwrap_or_else(|| file_id.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    if !refs.is_empty() {
+        notes.push(format!("[referenced file(s): {}]", refs.join(", ")));
+    }
+    let audio = attachments
+        .iter()
+        .filter(|a| matches!(a, PromptAttachment::Audio { .. }))
+        .count();
+    if audio > 0 {
+        notes.push(format!("[attached {audio} audio clip(s)]"));
+    }
+    notes
+}
+
 fn render_transcript_entry(msg: &NormalizedMessage) -> Option<String> {
     match msg {
         NormalizedMessage::System(_) => None,
-        NormalizedMessage::User { text, images } => {
+        NormalizedMessage::User { text, attachments } => {
             let mut s = String::from("[user]\n");
             if !text.trim().is_empty() {
                 s.push_str(text.trim());
             }
-            if !images.is_empty() {
+            let notes = summarize_attachments(attachments);
+            if !notes.is_empty() {
                 if !text.trim().is_empty() {
                     s.push('\n');
                 }
-                s.push_str(&format!("[attached {} image(s)]", images.len()));
+                s.push_str(&notes.join("\n"));
             }
             Some(s)
         }
@@ -414,25 +787,86 @@ pub fn build_initial_acp_blocks(
     tool_choice: Option<&Value>,
     parallel_tool_calls: Option<bool>,
 ) -> Vec<Value> {
-    let mut blocks = Vec::new();
+    build_initial_acp_blocks_with_options(
+        messages,
+        with_mcp_tools,
+        tool_choice,
+        parallel_tool_calls,
+        None,
+        false,
+    )
+}
 
-    let mut sys_parts: Vec<String> = messages
+/// Combine all system messages, the MCP directive, and the `response_format`
+/// directive into a single native system prompt (e.g. for `session/new`
+/// `_meta.antigravity.systemPrompt.append`). Returns `None` when there is
+/// nothing to append.
+pub fn build_native_system_prompt(
+    messages: &[NormalizedMessage],
+    with_mcp_tools: bool,
+    tool_choice: Option<&Value>,
+    parallel_tool_calls: Option<bool>,
+    response_format: Option<&Value>,
+) -> Option<String> {
+    let mut parts: Vec<String> = messages
         .iter()
         .filter_map(|m| match m {
             NormalizedMessage::System(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
             _ => None,
         })
         .collect();
-
     if let Some(directive) = build_mcp_directive(with_mcp_tools, tool_choice, parallel_tool_calls) {
-        sys_parts.push(directive);
+        parts.push(directive);
     }
+    if let Some(directive) = render_response_format_directive(response_format) {
+        parts.push(directive);
+    }
+    let trimmed = parts.join("\n\n").trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
 
-    if !sys_parts.is_empty() {
-        blocks.push(text_block(format!(
-            "<system_instructions>\n{}\n</system_instructions>",
-            sys_parts.join("\n\n")
-        )));
+/// Like [`build_initial_acp_blocks`], but additionally renders the
+/// `response_format` directive inside `<system_instructions>`, and can skip
+/// that block entirely when the system prompt was already delivered via
+/// `session/new` `_meta.antigravity.systemPrompt.append`.
+pub fn build_initial_acp_blocks_with_options(
+    messages: &[NormalizedMessage],
+    with_mcp_tools: bool,
+    tool_choice: Option<&Value>,
+    parallel_tool_calls: Option<bool>,
+    response_format: Option<&Value>,
+    skip_initial_system_block: bool,
+) -> Vec<Value> {
+    let mut blocks = Vec::new();
+
+    if !skip_initial_system_block {
+        let mut sys_parts: Vec<String> = messages
+            .iter()
+            .filter_map(|m| match m {
+                NormalizedMessage::System(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                _ => None,
+            })
+            .collect();
+
+        if let Some(directive) =
+            build_mcp_directive(with_mcp_tools, tool_choice, parallel_tool_calls)
+        {
+            sys_parts.push(directive);
+        }
+        if let Some(directive) = render_response_format_directive(response_format) {
+            sys_parts.push(directive);
+        }
+
+        if !sys_parts.is_empty() {
+            blocks.push(text_block(format!(
+                "<system_instructions>\n{}\n</system_instructions>",
+                sys_parts.join("\n\n")
+            )));
+        }
     }
 
     let non_system: Vec<&NormalizedMessage> = messages
@@ -444,16 +878,17 @@ pub fn build_initial_acp_blocks(
         [] => {
             blocks.push(text_block(" "));
         }
-        [NormalizedMessage::User { text, images }] => {
-            for img in images {
-                blocks.push(image_block(img));
+        [NormalizedMessage::User { text, attachments }] => {
+            for att in attachments {
+                blocks.push(attachment_block(att));
             }
-            if !text.is_empty() || images.is_empty() {
+            if !text.is_empty() || attachments.is_empty() {
                 blocks.push(text_block(text.clone()));
             }
         }
         many => {
-            if let Some((NormalizedMessage::User { text, images }, prior)) = many.split_last() {
+            if let Some((NormalizedMessage::User { text, attachments }, prior)) = many.split_last()
+            {
                 let history: Vec<String> = prior
                     .iter()
                     .filter_map(|m| render_transcript_entry(m))
@@ -464,10 +899,10 @@ pub fn build_initial_acp_blocks(
                         history.join("\n\n")
                     )));
                 }
-                for img in images {
-                    blocks.push(image_block(img));
+                for att in attachments {
+                    blocks.push(attachment_block(att));
                 }
-                if !text.is_empty() || images.is_empty() {
+                if !text.is_empty() || attachments.is_empty() {
                     blocks.push(text_block(text.clone()));
                 }
             } else {
@@ -499,6 +934,25 @@ pub fn build_delta_acp_blocks(
     tool_choice: Option<&Value>,
     parallel_tool_calls: Option<bool>,
 ) -> Vec<Value> {
+    build_delta_acp_blocks_with_options(
+        delta,
+        with_mcp_tools,
+        tool_choice,
+        parallel_tool_calls,
+        None,
+    )
+}
+
+/// Like [`build_delta_acp_blocks`], but additionally renders the
+/// `response_format` directive inside the delta `<system_instructions>` block
+/// when present.
+pub fn build_delta_acp_blocks_with_options(
+    delta: &[NormalizedMessage],
+    with_mcp_tools: bool,
+    tool_choice: Option<&Value>,
+    parallel_tool_calls: Option<bool>,
+    response_format: Option<&Value>,
+) -> Vec<Value> {
     let mut blocks = Vec::new();
 
     let mut extra_directives = Vec::new();
@@ -518,6 +972,9 @@ pub fn build_delta_acp_blocks(
             extra_directives.push(d);
         }
     }
+    if let Some(directive) = render_response_format_directive(response_format) {
+        extra_directives.push(directive);
+    }
     if !extra_directives.is_empty() {
         blocks.push(text_block(format!(
             "<system_instructions>\n{}\n</system_instructions>",
@@ -530,19 +987,19 @@ pub fn build_delta_acp_blocks(
         .filter(|m| !matches!(m, NormalizedMessage::System(_)))
         .collect();
 
-    if let [NormalizedMessage::User { text, images }] = non_system.as_slice() {
-        for img in images {
-            blocks.push(image_block(img));
+    if let [NormalizedMessage::User { text, attachments }] = non_system.as_slice() {
+        for att in attachments {
+            blocks.push(attachment_block(att));
         }
-        if !text.is_empty() || images.is_empty() {
+        if !text.is_empty() || attachments.is_empty() {
             blocks.push(text_block(text.clone()));
         }
     } else {
         for msg in non_system {
             match msg {
-                NormalizedMessage::User { text, images } => {
-                    for img in images {
-                        blocks.push(image_block(img));
+                NormalizedMessage::User { text, attachments } => {
+                    for att in attachments {
+                        blocks.push(attachment_block(att));
                     }
                     if !text.trim().is_empty() {
                         blocks.push(text_block(text.clone()));
@@ -566,6 +1023,12 @@ pub fn build_delta_acp_blocks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn resource_block(blocks: &[Value]) -> Option<&Value> {
+        blocks
+            .iter()
+            .find(|b| b.get("type").and_then(Value::as_str) == Some("resource"))
+    }
 
     #[test]
     fn single_turn_with_mcp_tools_uses_mcp_directive_without_xml_hack() {
@@ -643,5 +1106,519 @@ mod tests {
         assert!(
             matches!(&norm[3], NormalizedMessage::Tool { tool_call_id, .. } if tool_call_id == "call_99")
         );
+    }
+
+    #[test]
+    fn chat_completions_file_with_data_url_emits_resource_block() {
+        let raw = vec![json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Summarize this PDF"},
+                {"type": "file", "file": {"filename": "label.pdf", "file_data": "data:application/pdf;base64,JVBERi0xLjQ="}}
+            ]
+        })];
+        let norm = normalize_chat_messages(&raw);
+        let blocks = build_initial_acp_blocks(&norm, false, None, None);
+
+        let res = resource_block(&blocks)
+            .and_then(|b| b.get("resource"))
+            .expect("expected a resource block");
+        assert_eq!(
+            res.get("uri").and_then(Value::as_str),
+            Some("file:///label.pdf")
+        );
+        assert_eq!(
+            res.get("mimeType").and_then(Value::as_str),
+            Some("application/pdf")
+        );
+        assert_eq!(
+            res.get("blob").and_then(Value::as_str),
+            Some("JVBERi0xLjQ=")
+        );
+
+        let text: String = blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Summarize this PDF"));
+    }
+
+    #[test]
+    fn chat_completions_file_with_raw_base64_infers_mime() {
+        let raw = vec![json!({
+            "role": "user",
+            "content": [
+                {"type": "file", "file": {"filename": "notes.txt", "file_data": "aGVsbG8="}}
+            ]
+        })];
+        let norm = normalize_chat_messages(&raw);
+        let blocks = build_initial_acp_blocks(&norm, false, None, None);
+
+        let res = resource_block(&blocks)
+            .and_then(|b| b.get("resource"))
+            .expect("expected a resource block");
+        assert_eq!(
+            res.get("uri").and_then(Value::as_str),
+            Some("file:///notes.txt")
+        );
+        assert_eq!(
+            res.get("mimeType").and_then(Value::as_str),
+            Some("text/plain")
+        );
+        assert_eq!(res.get("blob").and_then(Value::as_str), Some("aGVsbG8="));
+    }
+
+    #[test]
+    fn file_data_url_refines_octet_stream_and_uses_default_filename() {
+        // octet-stream data URL + known filename -> refined MIME
+        let raw = vec![json!({
+            "role": "user",
+            "content": [
+                {"type": "file", "file": {"filename": "report.pdf", "file_data": "data:application/octet-stream;base64,JVBERi0xLjQ="}}
+            ]
+        })];
+        let norm = normalize_chat_messages(&raw);
+        let blocks = build_initial_acp_blocks(&norm, false, None, None);
+        let res = resource_block(&blocks)
+            .and_then(|b| b.get("resource"))
+            .unwrap();
+        assert_eq!(
+            res.get("uri").and_then(Value::as_str),
+            Some("file:///report.pdf")
+        );
+        assert_eq!(
+            res.get("mimeType").and_then(Value::as_str),
+            Some("application/pdf")
+        );
+
+        // data URL with explicit MIME but no filename -> default filename
+        let raw = vec![json!({
+            "role": "user",
+            "content": [
+                {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBERi0xLjQ="}}
+            ]
+        })];
+        let norm = normalize_chat_messages(&raw);
+        let blocks = build_initial_acp_blocks(&norm, false, None, None);
+        let res = resource_block(&blocks)
+            .and_then(|b| b.get("resource"))
+            .unwrap();
+        assert_eq!(
+            res.get("uri").and_then(Value::as_str),
+            Some("file:///attachment.pdf")
+        );
+    }
+
+    #[test]
+    fn responses_input_file_nested_and_flat() {
+        // Nested "file" object inside a role:user content array.
+        let input = json!([
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "check this"},
+                    {"type": "input_file", "file": {"filename": "report.pdf", "file_data": "data:application/pdf;base64,JVBERi0xLjQ="}}
+                ]
+            }
+        ]);
+        let norm = normalize_responses_input(None, Some(&input));
+        let blocks = build_initial_acp_blocks(&norm, false, None, None);
+        let res = resource_block(&blocks)
+            .and_then(|b| b.get("resource"))
+            .unwrap();
+        assert_eq!(
+            res.get("uri").and_then(Value::as_str),
+            Some("file:///report.pdf")
+        );
+        assert_eq!(
+            res.get("blob").and_then(Value::as_str),
+            Some("JVBERi0xLjQ=")
+        );
+
+        // Top-level input_file item in `input` (nested file object).
+        let input = json!([
+            {"type": "input_file", "file": {"filename": "top.pdf", "file_data": "data:application/pdf;base64,QUJD"}}
+        ]);
+        let norm = normalize_responses_input(None, Some(&input));
+        let blocks = build_initial_acp_blocks(&norm, false, None, None);
+        let res = resource_block(&blocks)
+            .and_then(|b| b.get("resource"))
+            .unwrap();
+        assert_eq!(
+            res.get("uri").and_then(Value::as_str),
+            Some("file:///top.pdf")
+        );
+
+        // Flat input_file fields (no nested "file" object), as used by the
+        // OpenAI Responses API.
+        let input = json!([
+            {"type": "input_file", "filename": "flat.txt", "file_data": "data:text/plain;base64,aGk="}
+        ]);
+        let norm = normalize_responses_input(None, Some(&input));
+        let blocks = build_initial_acp_blocks(&norm, false, None, None);
+        let res = resource_block(&blocks)
+            .and_then(|b| b.get("resource"))
+            .unwrap();
+        assert_eq!(
+            res.get("uri").and_then(Value::as_str),
+            Some("file:///flat.txt")
+        );
+        assert_eq!(
+            res.get("mimeType").and_then(Value::as_str),
+            Some("text/plain")
+        );
+        assert_eq!(res.get("blob").and_then(Value::as_str), Some("aGk="));
+
+        // Flat input_file with only a file_id -> unresolved FileRef text note.
+        let input = json!([
+            {"type": "input_file", "filename": "remote.pdf", "file_id": "file_abc123"}
+        ]);
+        let norm = normalize_responses_input(None, Some(&input));
+        let blocks = build_initial_acp_blocks(&norm, false, None, None);
+        assert!(resource_block(&blocks).is_none());
+        let text: String = blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("[file: remote.pdf]"));
+    }
+
+    #[test]
+    fn input_audio_emits_audio_block() {
+        // data: URL payload
+        let raw = vec![json!({
+            "role": "user",
+            "content": [
+                {"type": "input_audio", "input_audio": {"data": "data:audio/wav;base64,UklGRg==", "format": "wav"}}
+            ]
+        })];
+        let norm = normalize_chat_messages(&raw);
+        let blocks = build_initial_acp_blocks(&norm, false, None, None);
+        assert!(blocks
+            .iter()
+            .any(|b| b.get("type").and_then(Value::as_str) == Some("audio")
+                && b.get("mimeType").and_then(Value::as_str) == Some("audio/wav")
+                && b.get("data").and_then(Value::as_str) == Some("UklGRg==")));
+
+        // Raw base64 payload with format fallback
+        let raw = vec![json!({
+            "role": "user",
+            "content": [
+                {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "mp3"}}
+            ]
+        })];
+        let norm = normalize_chat_messages(&raw);
+        let blocks = build_initial_acp_blocks(&norm, false, None, None);
+        assert!(blocks
+            .iter()
+            .any(|b| b.get("type").and_then(Value::as_str) == Some("audio")
+                && b.get("mimeType").and_then(Value::as_str) == Some("audio/mpeg")
+                && b.get("data").and_then(Value::as_str) == Some("UklGRg==")));
+    }
+
+    #[test]
+    fn history_renders_file_attachment_note() {
+        let raw = vec![
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "here is a doc"},
+                    {"type": "file", "file": {"filename": "doc.pdf", "file_data": "data:application/pdf;base64,JVBERi0xLjQ="}}
+                ]
+            }),
+            json!({"role": "assistant", "content": "got it"}),
+            json!({"role": "user", "content": "thanks"}),
+        ];
+        let norm = normalize_chat_messages(&raw);
+        let blocks = build_initial_acp_blocks(&norm, false, None, None);
+        let text: String = blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("<conversation_history>"));
+        assert!(text.contains("here is a doc"));
+        assert!(text.contains("[attached file(s): doc.pdf]"));
+    }
+
+    #[test]
+    fn remote_image_url_emits_resource_link() {
+        let raw = vec![json!({
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "https://example.com/img/photo.png"}}
+            ]
+        })];
+        let norm = normalize_chat_messages(&raw);
+        let blocks = build_initial_acp_blocks(&norm, false, None, None);
+        let link = blocks
+            .iter()
+            .find(|b| b.get("type").and_then(Value::as_str) == Some("resource_link"))
+            .expect("resource_link block");
+        assert_eq!(
+            link.get("uri").and_then(Value::as_str),
+            Some("https://example.com/img/photo.png")
+        );
+        assert_eq!(link.get("name").and_then(Value::as_str), Some("photo.png"));
+        assert_eq!(
+            link.get("mimeType").and_then(Value::as_str),
+            Some("image/png")
+        );
+
+        // Non-http(s) URL keeps the readable text fallback.
+        let raw = vec![json!({
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": "file:///tmp/local.png"}
+            ]
+        })];
+        let norm = normalize_chat_messages(&raw);
+        let blocks = build_initial_acp_blocks(&norm, false, None, None);
+        assert!(!blocks
+            .iter()
+            .any(|b| b.get("type").and_then(Value::as_str) == Some("resource_link")));
+        let text: String = blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("[image: file:///tmp/local.png]"));
+    }
+
+    #[test]
+    fn remote_file_url_emits_resource_link() {
+        let raw = vec![json!({
+            "role": "user",
+            "content": [
+                {"type": "file", "file": {"filename": "report.pdf", "file_url": "https://example.com/files/report.pdf"}}
+            ]
+        })];
+        let norm = normalize_chat_messages(&raw);
+        let blocks = build_initial_acp_blocks(&norm, false, None, None);
+        let link = blocks
+            .iter()
+            .find(|b| b.get("type").and_then(Value::as_str) == Some("resource_link"))
+            .expect("resource_link block");
+        assert_eq!(
+            link.get("uri").and_then(Value::as_str),
+            Some("https://example.com/files/report.pdf")
+        );
+        assert_eq!(link.get("name").and_then(Value::as_str), Some("report.pdf"));
+        assert_eq!(
+            link.get("mimeType").and_then(Value::as_str),
+            Some("application/pdf")
+        );
+
+        // Flat input_file with file_url: name derived from URL basename.
+        let input = json!([
+            {"type": "input_file", "file_url": "https://example.com/dataset.csv"}
+        ]);
+        let norm = normalize_responses_input(None, Some(&input));
+        let blocks = build_initial_acp_blocks(&norm, false, None, None);
+        let link = blocks
+            .iter()
+            .find(|b| b.get("type").and_then(Value::as_str) == Some("resource_link"))
+            .expect("resource_link block");
+        assert_eq!(
+            link.get("name").and_then(Value::as_str),
+            Some("dataset.csv")
+        );
+        assert_eq!(
+            link.get("mimeType").and_then(Value::as_str),
+            Some("text/csv")
+        );
+    }
+
+    #[test]
+    fn file_id_resolves_against_file_store_to_resource_blob() {
+        let store = crate::files::FileStore::new();
+        store.put(crate::files::StoredFile {
+            id: "file_abc123".into(),
+            filename: "stored.pdf".into(),
+            mime_type: "application/pdf".into(),
+            bytes: 9,
+            base64_data: "JVBERi0xLjQ=".into(),
+            purpose: "assistants".into(),
+            created_at: 0,
+        });
+
+        // Unresolved FileRef -> readable text note, no resource block.
+        let input = json!([
+            {"type": "input_file", "filename": "remote.pdf", "file_id": "file_abc123"}
+        ]);
+        let mut norm = normalize_responses_input(None, Some(&input));
+        let blocks = build_initial_acp_blocks(&norm, false, None, None);
+        assert!(resource_block(&blocks).is_none());
+        let text: String = blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("[file: remote.pdf]"));
+
+        // Resolved: caller filename wins, stored mime/blob are used.
+        resolve_file_references(&mut norm, &store);
+        let blocks = build_initial_acp_blocks(&norm, false, None, None);
+        let res = resource_block(&blocks)
+            .and_then(|b| b.get("resource"))
+            .expect("resource block");
+        assert_eq!(
+            res.get("uri").and_then(Value::as_str),
+            Some("file:///remote.pdf")
+        );
+        assert_eq!(
+            res.get("mimeType").and_then(Value::as_str),
+            Some("application/pdf")
+        );
+        assert_eq!(
+            res.get("blob").and_then(Value::as_str),
+            Some("JVBERi0xLjQ=")
+        );
+
+        // Without a caller filename, the stored filename is used.
+        let input = json!([
+            {"type": "input_file", "file_id": "file_abc123"}
+        ]);
+        let mut norm = normalize_responses_input(None, Some(&input));
+        resolve_file_references(&mut norm, &store);
+        let blocks = build_initial_acp_blocks(&norm, false, None, None);
+        let res = resource_block(&blocks)
+            .and_then(|b| b.get("resource"))
+            .expect("resource block");
+        assert_eq!(
+            res.get("uri").and_then(Value::as_str),
+            Some("file:///stored.pdf")
+        );
+
+        // Unknown id stays an unresolved text note.
+        let input = json!([
+            {"type": "input_file", "file_id": "file_missing"}
+        ]);
+        let mut norm = normalize_responses_input(None, Some(&input));
+        resolve_file_references(&mut norm, &store);
+        let blocks = build_initial_acp_blocks(&norm, false, None, None);
+        assert!(resource_block(&blocks).is_none());
+        let text: String = blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("[file: file_missing]"));
+    }
+
+    #[test]
+    fn renders_response_format_directives() {
+        assert!(render_response_format_directive(None).is_none());
+        assert!(render_response_format_directive(Some(&json!({"type": "text"}))).is_none());
+        assert!(render_response_format_directive(Some(&Value::Null)).is_none());
+
+        let obj = render_response_format_directive(Some(&json!({"type": "json_object"})))
+            .expect("json_object directive");
+        assert!(obj.contains("ONLY a single valid JSON object"));
+        assert!(obj.to_lowercase().contains("code fence"));
+
+        // Chat Completions nested shape.
+        let nested = json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "persona",
+                "description": "A user persona",
+                "schema": {"type": "object", "properties": {"name": {"type": "string"}}}
+            }
+        });
+        let out = render_response_format_directive(Some(&nested)).expect("directive");
+        assert!(out.contains("ONLY valid JSON"));
+        assert!(out.contains("persona"));
+        assert!(out.contains("A user persona"));
+        assert!(out.contains("\"type\":\"object\""));
+
+        // Responses API flat `text.format` shape.
+        let flat = json!({
+            "type": "json_schema",
+            "name": "persona",
+            "description": "A user persona",
+            "schema": {"type": "object", "properties": {"name": {"type": "string"}}}
+        });
+        let out = render_response_format_directive(Some(&flat)).expect("directive");
+        assert!(out.contains("ONLY valid JSON"));
+        assert!(out.contains("persona"));
+        assert!(out.contains("A user persona"));
+        assert!(out.contains("\"type\":\"object\""));
+    }
+
+    #[test]
+    fn native_system_prompt_and_skipped_initial_system_block() {
+        let raw = vec![
+            json!({"role": "system", "content": "You are concise."}),
+            json!({"role": "user", "content": "hi"}),
+        ];
+        let norm = normalize_chat_messages(&raw);
+        let rf = json!({"type": "json_object"});
+
+        let native = build_native_system_prompt(&norm, true, None, None, Some(&rf))
+            .expect("native system prompt");
+        assert!(native.contains("You are concise."));
+        assert!(native.contains(MCP_SERVER_NAME));
+        assert!(native.contains("ONLY a single valid JSON object"));
+
+        // No system messages, no MCP tools, no response_format -> None.
+        let user_only = vec![NormalizedMessage::User {
+            text: "hi".into(),
+            attachments: vec![],
+        }];
+        assert!(build_native_system_prompt(&user_only, false, None, None, None).is_none());
+
+        // skip_initial_system_block: true -> no <system_instructions> block.
+        let blocks =
+            build_initial_acp_blocks_with_options(&norm, true, None, None, Some(&rf), true);
+        let text: String = blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!text.contains("<system_instructions>"));
+        assert!(text.contains("hi"));
+
+        // skip_initial_system_block: false -> directive inside the block.
+        let blocks =
+            build_initial_acp_blocks_with_options(&norm, true, None, None, Some(&rf), false);
+        let text: String = blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("<system_instructions>"));
+        assert!(text.contains("You are concise."));
+        assert!(text.contains("ONLY a single valid JSON object"));
+    }
+
+    #[test]
+    fn delta_blocks_include_response_format_directive() {
+        let delta = vec![NormalizedMessage::User {
+            text: "again".into(),
+            attachments: vec![],
+        }];
+        let rf = json!({"type": "json_object"});
+
+        let blocks = build_delta_acp_blocks_with_options(&delta, false, None, None, Some(&rf));
+        let text: String = blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("<system_instructions>"));
+        assert!(text.contains("ONLY a single valid JSON object"));
+
+        let blocks = build_delta_acp_blocks(&delta, false, None, None);
+        let text: String = blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!text.contains("<system_instructions>"));
+        assert!(text.contains("again"));
     }
 }
