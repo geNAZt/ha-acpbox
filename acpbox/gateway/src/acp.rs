@@ -90,9 +90,10 @@ impl AgentCapabilities {
             })
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let antigravity = result
+        let antigravity = caps
             .get("_meta")
             .and_then(|m| m.get("antigravity"))
+            .or_else(|| result.get("_meta").and_then(|m| m.get("antigravity")))
             .unwrap_or(&Value::Null);
         let antigravity_system_prompt_append = antigravity
             .get("systemPrompt")
@@ -454,6 +455,7 @@ impl AcpAgent {
             session_close = agent.capabilities.session_close,
             session_load = agent.capabilities.session_load,
             session_resume = agent.capabilities.session_resume,
+            system_prompt_append = agent.capabilities.antigravity_system_prompt_append,
             "ACP agent initialized"
         );
 
@@ -1637,6 +1639,29 @@ mod tests {
         assert!(!caps3.antigravity_turn_usage);
         assert!(!caps3.antigravity_tier);
         assert!(!caps3.antigravity_auto_review);
+
+        // Real AGY nests `_meta.antigravity` inside `agentCapabilities`.
+        let init_nested_meta = json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": true,
+                "sessionCapabilities": {"resume": {}, "close": {}, "load": {}, "fork": {}},
+                "mcpCapabilities": {"http": true},
+                "_meta": {
+                    "antigravity": {
+                        "tier": true,
+                        "systemPrompt": {"append": true},
+                        "autoReview": true,
+                        "turnUsage": true,
+                    }
+                }
+            }
+        });
+        let caps4 = AgentCapabilities::from_init_result(&init_nested_meta);
+        assert!(caps4.antigravity_system_prompt_append);
+        assert!(caps4.antigravity_turn_usage);
+        assert!(caps4.antigravity_tier);
+        assert!(caps4.antigravity_auto_review);
     }
 
     #[test]

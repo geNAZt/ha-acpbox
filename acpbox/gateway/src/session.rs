@@ -21,9 +21,10 @@ use crate::error::{quota_error_for_text, ApiError};
 use crate::mcp::{McpToolDef, McpToolResult, PendingToolCall, MCP_SERVER_NAME};
 use crate::openai::{ToolCallFunction, ToolCallItem, Usage};
 use crate::prompt::{
-    build_delta_acp_blocks_with_options, build_initial_acp_blocks_with_options,
-    build_native_system_prompt, fingerprint_assistant_reply, fingerprint_messages,
-    NormalizedMessage, PromptAttachment,
+    acp_prompt_text_bytes, build_delta_acp_blocks_with_options,
+    build_initial_acp_blocks_with_options, build_native_system_prompt, fingerprint_assistant_reply,
+    fingerprint_messages, fingerprints_match_prefix, NormalizedMessage, PromptAttachment,
+    MAX_ACP_PROMPT_TEXT_BYTES,
 };
 use crate::session_store::{ArchivedSessionMeta, SessionStore};
 
@@ -359,6 +360,7 @@ pub struct SessionTurnState {
     pub event_rx: mpsc::UnboundedReceiver<PromptEvent>,
     pub inflight_calls: HashMap<String, oneshot::Sender<McpToolResult>>,
     pub committed_fingerprints: Vec<String>,
+    pub committed_last_reasoning: Option<String>,
     pub last_usage: Usage,
 }
 
@@ -1035,6 +1037,27 @@ impl SessionManager {
             return Ok(None);
         }
 
+        // If the client also appended new user message(s) after the tool outputs, validate
+        // and prepare the follow-up BEFORE mutating/unblocking in-flight tool calls.
+        let trailing_slice = &input.messages[last_matched_idx + 1..];
+        let has_trailing_user = trailing_slice
+            .iter()
+            .any(|m| matches!(m, NormalizedMessage::User { .. }));
+        let trailing_followup = if has_trailing_user {
+            let blocks = build_delta_acp_blocks_with_options(
+                trailing_slice,
+                !input.mcp_tools.is_empty(),
+                input.tool_choice,
+                input.parallel_tool_calls,
+                input.response_format,
+            );
+            validate_acp_prompt_size(&blocks, false)?;
+            warn_unsupported_attachments(session.agent.capabilities(), trailing_slice);
+            Some(FollowupPrompt { blocks })
+        } else {
+            None
+        };
+
         session.touch();
         session.set_mcp_tools(input.mcp_tools.clone());
 
@@ -1071,26 +1094,6 @@ impl SessionManager {
                 true,
             ));
         }
-
-        // If the client also appended new user message(s) after the tool outputs, queue them.
-        let trailing_slice = &input.messages[last_matched_idx + 1..];
-        let has_trailing_user = trailing_slice
-            .iter()
-            .any(|m| matches!(m, NormalizedMessage::User { .. }));
-        let trailing_followup = if has_trailing_user {
-            warn_unsupported_attachments(session.agent.capabilities(), trailing_slice);
-            Some(FollowupPrompt {
-                blocks: build_delta_acp_blocks_with_options(
-                    trailing_slice,
-                    !input.mcp_tools.is_empty(),
-                    input.tool_choice,
-                    input.parallel_tool_calls,
-                    input.response_format,
-                ),
-            })
-        } else {
-            None
-        };
 
         session.worker.acquire_turn_slot(&session).await;
 
@@ -1153,13 +1156,23 @@ impl SessionManager {
                 continue;
             }
 
+            if !fingerprints_match_prefix(
+                &turn.committed_fingerprints,
+                incoming_fingerprints,
+                turn.committed_last_reasoning.as_deref(),
+            ) {
+                continue;
+            }
             let committed_len = turn.committed_fingerprints.len();
-            if committed_len == 0 || incoming_fingerprints.len() <= committed_len {
-                continue;
-            }
-            if incoming_fingerprints[..committed_len] != turn.committed_fingerprints[..] {
-                continue;
-            }
+
+            let delta_blocks = build_delta_acp_blocks_with_options(
+                &input.messages[committed_len..],
+                !input.mcp_tools.is_empty(),
+                input.tool_choice,
+                input.parallel_tool_calls,
+                input.response_format,
+            );
+            validate_acp_prompt_size(&delta_blocks, false)?;
 
             // Prefix matches! Switch model if changed and send only the delta messages.
             candidate.touch();
@@ -1195,13 +1208,6 @@ impl SessionManager {
                     .await;
             }
 
-            let delta_blocks = build_delta_acp_blocks_with_options(
-                &input.messages[committed_len..],
-                !input.mcp_tools.is_empty(),
-                input.tool_choice,
-                input.parallel_tool_calls,
-                input.response_format,
-            );
             turn.last_usage = Usage::default();
             spawn_prompt_on_session(&candidate, &mut turn, delta_blocks);
 
@@ -1266,7 +1272,7 @@ impl SessionManager {
                 continue;
             }
 
-            let (parent_committed, parent_model) = {
+            let (parent_committed, parent_reasoning, parent_model) = {
                 let Ok(parent_turn) = Arc::clone(&candidate.turn).try_lock_owned() else {
                     continue;
                 };
@@ -1275,17 +1281,28 @@ impl SessionManager {
                 }
                 (
                     parent_turn.committed_fingerprints.clone(),
+                    parent_turn.committed_last_reasoning.clone(),
                     parent_turn.current_model.clone(),
                 )
             };
 
+            if !fingerprints_match_prefix(
+                &parent_committed,
+                incoming_fingerprints,
+                parent_reasoning.as_deref(),
+            ) {
+                continue;
+            }
             let committed_len = parent_committed.len();
-            if committed_len == 0 || committed_len >= incoming_fingerprints.len() {
-                continue;
-            }
-            if incoming_fingerprints[..committed_len] != parent_committed[..] {
-                continue;
-            }
+            let with_mcp_tools = !input.mcp_tools.is_empty();
+            let delta_blocks = build_delta_acp_blocks_with_options(
+                &input.messages[committed_len..],
+                with_mcp_tools,
+                input.tool_choice,
+                input.parallel_tool_calls,
+                input.response_format,
+            );
+            validate_acp_prompt_size(&delta_blocks, false)?;
 
             // Strict prefix only: the exact-continuation case is handled by step 2.
             let parent_acp_sid = candidate.acp_session_id();
@@ -1301,7 +1318,6 @@ impl SessionManager {
                 }
             };
 
-            let with_mcp_tools = !input.mcp_tools.is_empty();
             let mcp_id = uuid::Uuid::new_v4().simple().to_string();
             let (dummy_tx, dummy_rx) = mpsc::unbounded_channel();
             drop(dummy_tx);
@@ -1324,6 +1340,7 @@ impl SessionManager {
                     event_rx: dummy_rx,
                     inflight_calls: HashMap::new(),
                     committed_fingerprints: parent_committed,
+                    committed_last_reasoning: parent_reasoning,
                     last_usage: Usage::default(),
                 })),
             });
@@ -1361,13 +1378,6 @@ impl SessionManager {
                 &input.messages[committed_len..],
             );
 
-            let delta_blocks = build_delta_acp_blocks_with_options(
-                &input.messages[committed_len..],
-                with_mcp_tools,
-                input.tool_choice,
-                input.parallel_tool_calls,
-                input.response_format,
-            );
             spawn_prompt_on_session(&session, &mut turn, delta_blocks);
 
             let guard = ActiveStepGuard::new(Arc::clone(self), mcp_id);
@@ -1417,6 +1427,10 @@ impl SessionManager {
         if delta_blocks.is_empty() {
             self.session_store.restore_claim(meta);
             return Ok(None);
+        }
+        if let Err(err) = validate_acp_prompt_size(&delta_blocks, false) {
+            self.session_store.restore_claim(meta);
+            return Err(err);
         }
 
         self.enforce_capacity().await;
@@ -1478,6 +1492,7 @@ impl SessionManager {
                 event_rx: dummy_rx,
                 inflight_calls: HashMap::new(),
                 committed_fingerprints: meta.committed_fingerprints.clone(),
+                committed_last_reasoning: meta.last_assistant_reasoning.clone(),
                 last_usage: Usage::default(),
             })),
         });
@@ -1584,8 +1599,24 @@ impl SessionManager {
             None
         };
 
-        let mcp_id = uuid::Uuid::new_v4().simple().to_string();
         let with_mcp_tools = !input.mcp_tools.is_empty();
+        let initial_blocks = build_initial_acp_blocks_with_options(
+            &input.messages,
+            with_mcp_tools,
+            input.tool_choice,
+            input.parallel_tool_calls,
+            input.response_format,
+            use_native_sys && sys_append.is_some(),
+        );
+        let has_history = input
+            .messages
+            .iter()
+            .filter(|m| !matches!(m, NormalizedMessage::System(_)))
+            .count()
+            > 1;
+        validate_acp_prompt_size(&initial_blocks, has_history)?;
+
+        let mcp_id = uuid::Uuid::new_v4().simple().to_string();
         let (dummy_tx, dummy_rx) = mpsc::unbounded_channel();
         drop(dummy_tx);
 
@@ -1607,6 +1638,7 @@ impl SessionManager {
                 event_rx: dummy_rx,
                 inflight_calls: HashMap::new(),
                 committed_fingerprints: Vec::new(),
+                committed_last_reasoning: None,
                 last_usage: Usage::default(),
             })),
         });
@@ -1655,14 +1687,6 @@ impl SessionManager {
         }
         warn_unsupported_attachments(agent.capabilities(), &input.messages);
 
-        let initial_blocks = build_initial_acp_blocks_with_options(
-            &input.messages,
-            with_mcp_tools,
-            input.tool_choice,
-            input.parallel_tool_calls,
-            input.response_format,
-            use_native_sys && sys_append.is_some(),
-        );
         spawn_prompt_on_session(&session, &mut turn, initial_blocks);
 
         let guard = ActiveStepGuard::new(Arc::clone(self), mcp_id);
@@ -1760,6 +1784,7 @@ impl SessionManager {
                         session_key: session.session_key.clone(),
                         tools,
                         committed_fingerprints: turn.committed_fingerprints.clone(),
+                        last_assistant_reasoning: turn.committed_last_reasoning.clone(),
                         current_model: turn.current_model.clone(),
                         cwd: self.acp_config.workspace.clone(),
                         last_active_ms: session.last_active_ms(),
@@ -2069,6 +2094,23 @@ pub fn classify_agent_error(msg: &str) -> ApiError {
     ApiError::server_error(msg.to_string())
 }
 
+fn validate_acp_prompt_size(blocks: &[Value], is_fresh_replay: bool) -> Result<(), ApiError> {
+    let bytes = acp_prompt_text_bytes(blocks);
+    if bytes > MAX_ACP_PROMPT_TEXT_BYTES {
+        let reason = if is_fresh_replay {
+            "No existing ACP session matched the conversation history, so the full history had to be replayed into a fresh session"
+        } else {
+            "The prompt text for this turn is too large to send in a single ACP prompt"
+        };
+        return Err(ApiError::context_length_exceeded(format!(
+            "ACP prompt text ({bytes} bytes) exceeds the {MAX_ACP_PROMPT_TEXT_BYTES}-byte safe limit \
+             (AGY truncates USER_INPUT at 192,000 bytes, which would silently drop trailing context and the latest user message). \
+             {reason}. Start a new conversation or shorten the prompt."
+        )));
+    }
+    Ok(())
+}
+
 /// Warn when the request carries attachments the ACP agent cannot accept.
 fn warn_unsupported_attachments(caps: &AgentCapabilities, messages: &[NormalizedMessage]) {
     let mut image_count = 0usize;
@@ -2163,11 +2205,12 @@ impl PreparedTurn {
                         continue;
                     }
                     if let Some(quota_err) = quota_error_for_text(&text) {
-                        self.finish_prompt_cleanup(None).await;
+                        self.finish_prompt_cleanup(None, None).await;
                         return Err(quota_err);
                     }
                     let usage = self.turn.last_usage;
-                    self.finish_prompt_cleanup(Some(&text)).await;
+                    self.finish_prompt_cleanup(Some(&text), Some(&reasoning_text))
+                        .await;
                     return Ok(StepResult::Finished {
                         text,
                         reasoning_text,
@@ -2176,7 +2219,7 @@ impl PreparedTurn {
                     });
                 }
                 PromptEvent::Finished(Err(err_msg)) => {
-                    self.finish_prompt_cleanup(None).await;
+                    self.finish_prompt_cleanup(None, None).await;
                     return Err(classify_agent_error(&err_msg));
                 }
             }
@@ -2237,7 +2280,11 @@ impl PreparedTurn {
         });
     }
 
-    pub async fn finish_prompt_cleanup(&mut self, final_assistant_text: Option<&str>) {
+    pub async fn finish_prompt_cleanup(
+        &mut self,
+        final_assistant_text: Option<&str>,
+        final_reasoning_text: Option<&str>,
+    ) {
         self.turn.prompt_active = false;
         self.turn.prompt_task = None;
         self.guard.disarm();
@@ -2257,6 +2304,10 @@ impl PreparedTurn {
             let mut committed = self.incoming_fingerprints.clone();
             committed.push(fingerprint_assistant_reply(reply_text, &[]));
             self.turn.committed_fingerprints = committed;
+            self.turn.committed_last_reasoning = final_reasoning_text
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(str::to_string);
 
             let acp_sid = self.session.acp_session_id();
             if !acp_sid.is_empty() {
@@ -2270,6 +2321,7 @@ impl PreparedTurn {
                         .map(|g| g.clone())
                         .unwrap_or_default(),
                     committed_fingerprints: self.turn.committed_fingerprints.clone(),
+                    last_assistant_reasoning: self.turn.committed_last_reasoning.clone(),
                     current_model: self.turn.current_model.clone(),
                     cwd: self.sessions.acp_config.workspace.clone(),
                     last_active_ms: self.session.last_active_ms(),

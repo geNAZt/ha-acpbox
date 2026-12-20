@@ -506,6 +506,124 @@ pub fn fingerprint_assistant_reply(text: &str, tool_calls: &[ToolCallItem]) -> S
     })
 }
 
+fn strip_reasoning_wrapper(text: &str) -> &str {
+    let trimmed = text.trim();
+    for (open, close) in [
+        ("<think>", "</think>"),
+        ("<thinking>", "</thinking>"),
+        ("<thought>", "</thought>"),
+    ] {
+        if let Some(inner) = trimmed
+            .strip_prefix(open)
+            .and_then(|rest| rest.strip_suffix(close))
+        {
+            return inner.trim();
+        }
+    }
+    trimmed
+}
+
+/// Compare a single committed assistant fingerprint against an incoming
+/// assistant fingerprint, allowing clients that fold `reasoning_content` back
+/// into assistant `content` (e.g. prepending thinking text, wrapping it in
+/// `<think>...</think>`, or promoting reasoning-only replies).
+pub fn assistant_fingerprint_matches(
+    committed_fp: &str,
+    incoming_fp: &str,
+    committed_reasoning: Option<&str>,
+) -> bool {
+    if incoming_fp == committed_fp {
+        return true;
+    }
+    let Some(reasoning) = committed_reasoning
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    else {
+        return false;
+    };
+    let Some(committed_rest) = committed_fp.strip_prefix("ast:") else {
+        return false;
+    };
+    let Some(incoming_rest) = incoming_fp.strip_prefix("ast:") else {
+        return false;
+    };
+    let Some((committed_body, committed_tc)) = committed_rest.rsplit_once(":tc=") else {
+        return false;
+    };
+    let Some((incoming_body, incoming_tc)) = incoming_rest.rsplit_once(":tc=") else {
+        return false;
+    };
+    if committed_tc != incoming_tc {
+        return false;
+    }
+    if committed_body.is_empty() {
+        return strip_reasoning_wrapper(incoming_body) == reasoning;
+    }
+    let Some(prefix) = incoming_body.strip_suffix(committed_body) else {
+        return false;
+    };
+    if prefix.is_empty() {
+        return false;
+    }
+    let prefix_has_boundary = prefix.chars().last().is_some_and(char::is_whitespace)
+        || prefix.trim_end().ends_with('>');
+    if !prefix_has_boundary {
+        return false;
+    }
+    strip_reasoning_wrapper(prefix) == reasoning
+}
+
+/// Check whether `committed` is a strict prefix of `incoming`, tolerating
+/// clients that include `last_assistant_reasoning` in the final committed
+/// assistant message.
+pub fn fingerprints_match_prefix(
+    committed: &[String],
+    incoming: &[String],
+    last_assistant_reasoning: Option<&str>,
+) -> bool {
+    let committed_len = committed.len();
+    if committed_len == 0 || incoming.len() <= committed_len {
+        return false;
+    }
+    if committed_len > 1 && incoming[..committed_len - 1] != committed[..committed_len - 1] {
+        return false;
+    }
+    let last_idx = committed_len - 1;
+    assistant_fingerprint_matches(
+        &committed[last_idx],
+        &incoming[last_idx],
+        last_assistant_reasoning,
+    )
+}
+
+/// Safe UTF-8 byte budget for the text blocks of a single ACP `session/prompt`.
+///
+/// AGY hard-truncates combined `USER_INPUT` at 192,000 UTF-8 bytes (including
+/// its `<USER_REQUEST>` / `<ADDITIONAL_METADATA>` envelope), silently dropping
+/// the tail — including the latest user message. Staying under 190,000 bytes
+/// leaves 2,000 bytes of headroom for the envelope and block separators.
+pub const MAX_ACP_PROMPT_TEXT_BYTES: usize = 190_000;
+
+/// Compute the total UTF-8 byte length of `"text"` content blocks in an ACP
+/// `session/prompt` payload (including a conservative 2-byte inter-block
+/// separator between adjacent text blocks).
+pub fn acp_prompt_text_bytes(blocks: &[Value]) -> usize {
+    let mut total = 0usize;
+    let mut text_blocks = 0usize;
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) == Some("text") {
+            if let Some(text) = block.get("text").and_then(Value::as_str) {
+                if text_blocks > 0 {
+                    total = total.saturating_add(2);
+                }
+                total = total.saturating_add(text.len());
+                text_blocks += 1;
+            }
+        }
+    }
+    total
+}
+
 // ---------- ACP Prompt Block Construction ----------
 
 fn text_block(text: impl Into<String>) -> Value {
@@ -1620,5 +1738,161 @@ mod tests {
             .join("\n");
         assert!(!text.contains("<system_instructions>"));
         assert!(text.contains("again"));
+    }
+
+    #[test]
+    fn assistant_fingerprint_matches_exact_and_reasoning_folded_variants() {
+        let committed = fingerprint_assistant_reply("All updates applied.", &[]);
+        let reasoning = "Step 1 checked.\n\nStep 2 verified.\n\n";
+
+        let cases = [
+            // Exact match (no reasoning folded in)
+            (
+                "exact without reasoning",
+                committed.clone(),
+                fingerprint_assistant_reply("All updates applied.", &[]),
+                Some(reasoning),
+                true,
+            ),
+            // Zed-style: reasoning prepended with blank lines before answer
+            (
+                "zed prepended reasoning",
+                committed.clone(),
+                fingerprint_assistant_reply(
+                    "Step 1 checked.\n\nStep 2 verified.\n\n\n\n\nAll updates applied.",
+                    &[],
+                ),
+                Some(reasoning),
+                true,
+            ),
+            // Think-tag wrapped reasoning prepended before answer
+            (
+                "think-tag wrapped reasoning",
+                committed.clone(),
+                fingerprint_assistant_reply(
+                    "<think>Step 1 checked.\n\nStep 2 verified.</think>\n\nAll updates applied.",
+                    &[],
+                ),
+                Some(reasoning),
+                true,
+            ),
+            // Reasoning promoted into empty content (e.g. reasoning-only turn)
+            (
+                "reasoning promoted into empty reply",
+                fingerprint_assistant_reply("", &[]),
+                fingerprint_assistant_reply("Step 1 checked.\n\nStep 2 verified.", &[]),
+                Some(reasoning),
+                true,
+            ),
+            // Wrong reasoning text must not match
+            (
+                "different reasoning rejected",
+                committed.clone(),
+                fingerprint_assistant_reply("Different thoughts.\n\nAll updates applied.", &[]),
+                Some(reasoning),
+                false,
+            ),
+            // No committed reasoning must not accept extra prefix
+            (
+                "no committed reasoning rejects prefix",
+                committed.clone(),
+                fingerprint_assistant_reply(
+                    "Step 1 checked.\n\nStep 2 verified.\n\nAll updates applied.",
+                    &[],
+                ),
+                None,
+                false,
+            ),
+            // Missing whitespace boundary between reasoning and body rejected
+            (
+                "missing whitespace boundary rejected",
+                committed.clone(),
+                fingerprint_assistant_reply(
+                    "Step 1 checked.\n\nStep 2 verified.All updates applied.",
+                    &[],
+                ),
+                Some(reasoning),
+                false,
+            ),
+            // Different assistant body rejected
+            (
+                "different assistant body rejected",
+                committed.clone(),
+                fingerprint_assistant_reply(
+                    "Step 1 checked.\n\nStep 2 verified.\n\nDifferent answer.",
+                    &[],
+                ),
+                Some(reasoning),
+                false,
+            ),
+        ];
+
+        for (label, c_fp, i_fp, r, expected) in cases {
+            assert_eq!(
+                assistant_fingerprint_matches(&c_fp, &i_fp, r),
+                expected,
+                "case: {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn fingerprints_match_prefix_allows_reasoning_only_on_last_committed_message() {
+        let committed = vec![
+            "sys:Be helpful".to_string(),
+            "usr:turn 1:att=0:img=0:aud=0:file=0:link=0:ref=0".to_string(),
+            fingerprint_assistant_reply("Answer 1", &[]),
+        ];
+        let reasoning = "Thought 1\n\n";
+
+        let incoming_ok = vec![
+            "sys:Be helpful".to_string(),
+            "usr:turn 1:att=0:img=0:aud=0:file=0:link=0:ref=0".to_string(),
+            fingerprint_assistant_reply("Thought 1\n\n\n\n\nAnswer 1", &[]),
+            "usr:turn 2:att=0:img=0:aud=0:file=0:link=0:ref=0".to_string(),
+        ];
+        assert!(fingerprints_match_prefix(
+            &committed,
+            &incoming_ok,
+            Some(reasoning)
+        ));
+
+        // Earlier message mismatch must still fail even when last matches.
+        let mut incoming_bad_prefix = incoming_ok.clone();
+        incoming_bad_prefix[1] = "usr:edited turn 1:att=0:img=0:aud=0:file=0:link=0:ref=0".into();
+        assert!(!fingerprints_match_prefix(
+            &committed,
+            &incoming_bad_prefix,
+            Some(reasoning)
+        ));
+
+        // Equal length (no new turn) must fail.
+        assert!(!fingerprints_match_prefix(
+            &committed,
+            &incoming_ok[..3],
+            Some(reasoning)
+        ));
+    }
+
+    #[test]
+    fn acp_prompt_text_bytes_counts_utf8_text_and_ignores_binary_blobs() {
+        let blocks = vec![
+            text_block("hello"),      // 5 bytes
+            text_block("über"),       // 5 UTF-8 bytes (ü = 2 bytes) + 2 separator
+            json!({
+                "type": "image",
+                "mimeType": "image/png",
+                "data": "A".repeat(MAX_ACP_PROMPT_TEXT_BYTES + 10_000),
+            }),
+            json!({
+                "type": "resource",
+                "resource": {
+                    "uri": "file:///big.pdf",
+                    "mimeType": "application/pdf",
+                    "blob": "B".repeat(MAX_ACP_PROMPT_TEXT_BYTES + 10_000),
+                }
+            }),
+        ];
+        assert_eq!(acp_prompt_text_bytes(&blocks), 5 + 2 + 5);
     }
 }

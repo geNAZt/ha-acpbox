@@ -52,6 +52,15 @@ impl ApiError {
         )
     }
 
+    pub fn context_length_exceeded(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            message,
+            "context_length_exceeded",
+            "invalid_request_error",
+        )
+    }
+
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::new(
             StatusCode::NOT_FOUND,

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::mcp::McpToolDef;
+use crate::prompt::fingerprints_match_prefix;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchivedSessionMeta {
@@ -18,6 +19,8 @@ pub struct ArchivedSessionMeta {
     pub session_key: Option<String>,
     pub tools: Vec<McpToolDef>,
     pub committed_fingerprints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_assistant_reasoning: Option<String>,
     pub current_model: String,
     pub cwd: String,
     pub last_active_ms: u64,
@@ -254,9 +257,11 @@ impl SessionStore {
             })
             .filter(|e| e.tools.as_slice() == tools)
             .filter(|e| {
-                !e.committed_fingerprints.is_empty()
-                    && incoming_fingerprints.len() > e.committed_fingerprints.len()
-                    && incoming_fingerprints.starts_with(&e.committed_fingerprints)
+                fingerprints_match_prefix(
+                    &e.committed_fingerprints,
+                    incoming_fingerprints,
+                    e.last_assistant_reasoning.as_deref(),
+                )
             })
             .max_by(|a, b| {
                 (a.committed_fingerprints.len(), a.last_active_ms)
@@ -366,6 +371,7 @@ mod tests {
                 input_schema: json!({"type": "object"}),
             }],
             committed_fingerprints: vec!["fp1".into()],
+            last_assistant_reasoning: None,
             current_model: "model".into(),
             cwd: "/tmp".into(),
             last_active_ms: now_ms(),
@@ -630,6 +636,59 @@ mod tests {
         assert!(store.entries.read().unwrap().get("sess-r").is_none());
         store.restore_claim(claimed.unwrap());
         assert!(store.entries.read().unwrap().contains_key("sess-r"));
+
+        fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn find_and_claim_matches_reasoning_prepended_assistant_and_deserializes_legacy_meta() {
+        let tmp = temp_dir("reasoning");
+        let root = tmp.join("archive");
+        fs::create_dir_all(&root).unwrap();
+        let worker_home = tmp.join("worker");
+        fs::create_dir_all(worker_home.join(".gemini/antigravity-cli")).unwrap();
+
+        let store = SessionStore::open(root.clone());
+        let mut meta = make_meta("sess-reason");
+        meta.committed_fingerprints = vec![
+            "usr:hello:att=0:img=0:aud=0:file=0:link=0:ref=0".into(),
+            "ast:Final answer.:tc=".into(),
+        ];
+        meta.last_assistant_reasoning = Some("Internal thoughts.\n\n".into());
+        store.archive_sync(meta.clone(), &worker_home).unwrap();
+
+        // Also write a legacy meta.json without `last_assistant_reasoning` field.
+        let legacy_dir = root.join("sess-legacy");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(
+            legacy_dir.join("meta.json"),
+            serde_json::to_string(&json!({
+                "acp_session_id": "sess-legacy",
+                "session_key": null,
+                "tools": [],
+                "committed_fingerprints": ["fp-legacy"],
+                "current_model": "model",
+                "cwd": "/tmp",
+                "last_active_ms": now_ms(),
+                "archived_at_ms": now_ms(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let reopened = SessionStore::open(root.clone());
+        assert!(reopened.entries.read().unwrap().contains_key("sess-legacy"));
+
+        let incoming = vec![
+            "usr:hello:att=0:img=0:aud=0:file=0:link=0:ref=0".to_string(),
+            "ast:Internal thoughts.\n\n\n\n\nFinal answer.:tc=".to_string(),
+            "usr:next:att=0:img=0:aud=0:file=0:link=0:ref=0".to_string(),
+        ];
+        let claimed = reopened.find_and_claim(None, &meta.tools, &incoming);
+        assert_eq!(
+            claimed.expect("reasoning-folded prefix should match").acp_session_id,
+            "sess-reason"
+        );
 
         fs::remove_dir_all(&tmp).ok();
     }

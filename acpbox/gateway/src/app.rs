@@ -431,7 +431,7 @@ async fn stream_chat_completion(
         let next_ev = match tokio::time::timeout(wait_dur, prepared.turn.event_rx.recv()).await {
             Ok(Some(ev)) => ev,
             Ok(None) => {
-                prepared.finish_prompt_cleanup(None).await;
+                prepared.finish_prompt_cleanup(None, None).await;
                 return Err(ApiError::server_error(
                     "ACP prompt channel closed unexpectedly",
                 ));
@@ -457,7 +457,7 @@ async fn stream_chat_completion(
                 prepared.turn.last_usage.merge(u);
             }
             PromptEvent::Finished(Err(err_msg)) => {
-                prepared.finish_prompt_cleanup(None).await;
+                prepared.finish_prompt_cleanup(None, None).await;
                 return Err(classify_agent_error(&err_msg));
             }
             PromptEvent::Finished(Ok(_stop_reason)) => {
@@ -469,13 +469,15 @@ async fn stream_chat_completion(
                     continue;
                 }
                 if let Some(quota_err) = quota_error_for_text(&buffered_text) {
-                    prepared.finish_prompt_cleanup(None).await;
+                    prepared.finish_prompt_cleanup(None, None).await;
                     return Err(quota_err);
                 }
                 let usage = prepared.turn.last_usage;
                 let text = apply_stop_sequences(&buffered_text, &stop_sequences);
                 let reasoning = std::mem::take(&mut buffered_reasoning);
-                prepared.finish_prompt_cleanup(Some(&text)).await;
+                prepared
+                    .finish_prompt_cleanup(Some(&text), Some(&reasoning))
+                    .await;
                 // Emit buffered reasoning deltas as reasoning_content chunks before the
                 // final frames so reasoning reaches streaming clients even when the
                 // whole response arrives pre-flight.
@@ -518,7 +520,6 @@ async fn stream_chat_completion(
                 let text = apply_stop_sequences(&buffered_text, &stop_sequences);
                 let reasoning = std::mem::take(&mut buffered_reasoning);
                 prepared.guard.disarm();
-                prepared.finish_prompt_cleanup(Some(&text)).await;
                 if reasoning.is_empty() && extra_text.is_empty() {
                     return Ok(static_sse_response(build_complete_sse_payload(
                         &chat_id,
@@ -582,6 +583,7 @@ async fn stream_chat_completion(
 
     tokio::spawn(async move {
         let mut full_text = String::new();
+        let mut full_reasoning = buffered_reasoning.clone();
         let mut stop_filter = StopFilter::new(&stop_sequences);
 
         if send_sse_chunk(
@@ -628,7 +630,9 @@ async fn stream_chat_completion(
                     return;
                 }
                 if stop_filter.is_stopped() {
-                    prepared.finish_prompt_cleanup(Some(&full_text)).await;
+                    prepared
+                        .finish_prompt_cleanup(Some(&full_text), Some(&full_reasoning))
+                        .await;
                     let _ = send_sse_chunk(
                         &tx,
                         &format_chat_chunk(&chat_id, created, &model, json!({}), Some("stop")),
@@ -655,6 +659,7 @@ async fn stream_chat_completion(
                     if chunk.is_empty() {
                         continue;
                     }
+                    full_reasoning.push_str(&chunk);
                     let payload =
                         chat_completion_reasoning_chunk(&chat_id, created as i64, &model, &chunk);
                     if send_sse_chunk(&tx, &format!("data: {payload}\n\n"))
@@ -686,7 +691,9 @@ async fn stream_chat_completion(
                             return;
                         }
                         if stop_filter.is_stopped() {
-                            prepared.finish_prompt_cleanup(Some(&full_text)).await;
+                            prepared
+                                .finish_prompt_cleanup(Some(&full_text), Some(&full_reasoning))
+                                .await;
                             let _ = send_sse_chunk(
                                 &tx,
                                 &format_chat_chunk(
@@ -801,7 +808,9 @@ async fn stream_chat_completion(
                         .await;
                     }
                     let usage = prepared.turn.last_usage;
-                    prepared.finish_prompt_cleanup(Some(&full_text)).await;
+                    prepared
+                        .finish_prompt_cleanup(Some(&full_text), Some(&full_reasoning))
+                        .await;
                     let _ = send_sse_chunk(
                         &tx,
                         &format_chat_chunk(&chat_id, created, &model, json!({}), Some("stop")),
@@ -818,7 +827,7 @@ async fn stream_chat_completion(
                     return;
                 }
                 Ok(Some(PromptEvent::Finished(Err(err_msg)))) => {
-                    prepared.finish_prompt_cleanup(None).await;
+                    prepared.finish_prompt_cleanup(None, None).await;
                     let err_frame = format!(
                         "data: {}\n\ndata: [DONE]\n\n",
                         json!({"error": {"message": err_msg, "type": "server_error"}})
@@ -827,7 +836,7 @@ async fn stream_chat_completion(
                     return;
                 }
                 Ok(None) | Err(_) => {
-                    prepared.finish_prompt_cleanup(None).await;
+                    prepared.finish_prompt_cleanup(None, None).await;
                     let _ = send_sse_chunk(&tx, "data: [DONE]\n\n").await;
                     return;
                 }
@@ -1158,7 +1167,7 @@ async fn responses_handler(
             {
                 Ok(Some(ev)) => ev,
                 Ok(None) => {
-                    prepared.finish_prompt_cleanup(None).await;
+                    prepared.finish_prompt_cleanup(None, None).await;
                     cancel_watcher.abort();
                     state
                         .sessions
@@ -1220,7 +1229,7 @@ async fn responses_handler(
                     prepared.turn.last_usage.merge(u);
                 }
                 PromptEvent::Finished(Err(err_msg)) => {
-                    prepared.finish_prompt_cleanup(None).await;
+                    prepared.finish_prompt_cleanup(None, None).await;
                     cancel_watcher.abort();
                     state
                         .sessions
@@ -1237,7 +1246,7 @@ async fn responses_handler(
                         continue;
                     }
                     if let Some(quota_err) = quota_error_for_text(&buffered_text) {
-                        prepared.finish_prompt_cleanup(None).await;
+                        prepared.finish_prompt_cleanup(None, None).await;
                         cancel_watcher.abort();
                         state
                             .sessions
@@ -1280,7 +1289,7 @@ async fn responses_handler(
             );
             if send_sse_chunk(&tx, &created_frame).await.is_err() {
                 // Client disconnected before first frame
-                prepared.finish_prompt_cleanup(None).await;
+                prepared.finish_prompt_cleanup(None, None).await;
                 cancel_watcher.abort();
                 stream_sessions
                     .unregister_active_response(&stream_response_id)
@@ -1310,7 +1319,7 @@ async fn responses_handler(
                         .await
                         .is_err()
                         {
-                            prepared.finish_prompt_cleanup(None).await;
+                            prepared.finish_prompt_cleanup(None, None).await;
                             cancel_watcher.abort();
                             stream_sessions
                                 .unregister_active_response(&stream_response_id)
@@ -1333,7 +1342,7 @@ async fn responses_handler(
                         .await
                         .is_err()
                         {
-                            prepared.finish_prompt_cleanup(None).await;
+                            prepared.finish_prompt_cleanup(None, None).await;
                             cancel_watcher.abort();
                             stream_sessions
                                 .unregister_active_response(&stream_response_id)
@@ -1351,7 +1360,7 @@ async fn responses_handler(
                 let recv_res = tokio::select! {
                     () = tx.closed() => {
                         // Client disconnected mid-stream: drop `prepared` so `ActiveStepGuard` cancels ACP.
-                        prepared.finish_prompt_cleanup(None).await;
+                        prepared.finish_prompt_cleanup(None, None).await;
                         cancel_watcher.abort();
                         stream_sessions
                             .unregister_active_response(&stream_response_id)
@@ -1400,7 +1409,7 @@ async fn responses_handler(
                             )
                             .await;
                         }
-                        prepared.finish_prompt_cleanup(None).await;
+                        prepared.finish_prompt_cleanup(None, None).await;
                         cancel_watcher.abort();
                         stream_sessions
                             .unregister_active_response(&stream_response_id)
@@ -1430,7 +1439,7 @@ async fn responses_handler(
                         .await
                         .is_err()
                         {
-                            prepared.finish_prompt_cleanup(None).await;
+                            prepared.finish_prompt_cleanup(None, None).await;
                             cancel_watcher.abort();
                             stream_sessions
                                 .unregister_active_response(&stream_response_id)
@@ -1457,7 +1466,7 @@ async fn responses_handler(
                         .await
                         .is_err()
                         {
-                            prepared.finish_prompt_cleanup(None).await;
+                            prepared.finish_prompt_cleanup(None, None).await;
                             cancel_watcher.abort();
                             stream_sessions
                                 .unregister_active_response(&stream_response_id)
@@ -1489,7 +1498,7 @@ async fn responses_handler(
                             .await
                             .is_err()
                             {
-                                prepared.finish_prompt_cleanup(None).await;
+                                prepared.finish_prompt_cleanup(None, None).await;
                                 cancel_watcher.abort();
                                 stream_sessions
                                     .unregister_active_response(&stream_response_id)
@@ -1515,7 +1524,7 @@ async fn responses_handler(
                             .await
                             .is_err()
                             {
-                                prepared.finish_prompt_cleanup(None).await;
+                                prepared.finish_prompt_cleanup(None, None).await;
                                 cancel_watcher.abort();
                                 stream_sessions
                                     .unregister_active_response(&stream_response_id)
@@ -1535,7 +1544,9 @@ async fn responses_handler(
                             continue;
                         }
                         let usage = prepared.turn.last_usage;
-                        prepared.finish_prompt_cleanup(Some(&full_text)).await;
+                        prepared
+                            .finish_prompt_cleanup(Some(&full_text), Some(&reasoning_text))
+                            .await;
 
                         // Build final response
                         let mut val = serde_json::to_value(new_response_with_id(
@@ -1581,7 +1592,7 @@ async fn responses_handler(
                         return;
                     }
                     Ok(Some(PromptEvent::Finished(Err(err_msg)))) => {
-                        prepared.finish_prompt_cleanup(None).await;
+                        prepared.finish_prompt_cleanup(None, None).await;
                         if full_text.is_empty() && reasoning_text.is_empty() {
                             let err_ev = json!({
                                 "type": "error",
@@ -1624,11 +1635,13 @@ async fn responses_handler(
                         return;
                     }
                     Ok(None) | Err(_) => {
-                        prepared.finish_prompt_cleanup(None).await;
                         // The pre-flight loop may have already consumed `Finished(Ok(_))`,
                         // closing the event channel before the live loop saw it. Emit the
                         // completed response so the stream always terminates with one.
                         if stream_preflight_finished {
+                            prepared
+                                .finish_prompt_cleanup(Some(&full_text), Some(&reasoning_text))
+                                .await;
                             let usage = prepared.turn.last_usage;
                             let mut val = serde_json::to_value(new_response_with_id(
                                 stream_response_id.clone(),
@@ -1663,6 +1676,8 @@ async fn responses_handler(
                                 &format!("event: response.completed\ndata: {completed_ev}\n\n"),
                             )
                             .await;
+                        } else {
+                            prepared.finish_prompt_cleanup(None, None).await;
                         }
                         cancel_watcher.abort();
                         stream_sessions

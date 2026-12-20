@@ -1258,3 +1258,274 @@ async fn test_responses_live_streaming_and_crud() {
     gw.sessions.shutdown_all().await;
     std::fs::remove_dir_all(&root).ok();
 }
+
+const MOCK_AGY_NESTED_META_AGENT_PY: &str = r#"
+import json
+import sys
+
+send_lock = __import__("threading").Lock()
+sessions = {}
+session_counter = 0
+
+def send(obj):
+    with send_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def result_for(sid):
+    return {
+        "sessionId": sid,
+        "models": {"availableModels": [{"modelId": "mock-model"}], "currentModelId": "mock-model"},
+        "modes": {"availableModes": [{"id": "default"}], "currentModeId": "default"},
+    }
+
+def handle(req):
+    global session_counter
+    method = req.get("method")
+    params = req.get("params") or {}
+    rid = req.get("id")
+
+    if method == "initialize":
+        # Mirror real AGY: `_meta.antigravity` is nested inside `agentCapabilities`.
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "mcpCapabilities": {"http": True},
+                    "sessionCapabilities": {"close": {}, "load": {}, "resume": {}, "fork": {}},
+                    "loadSession": True,
+                    "_meta": {
+                        "antigravity": {
+                            "tier": True,
+                            "systemPrompt": {"append": True},
+                            "autoReview": True,
+                            "turnUsage": True,
+                        }
+                    },
+                },
+            },
+        })
+        return
+
+    if method == "session/new":
+        session_counter += 1
+        sid = f"nested-sess-{session_counter}"
+        sys_append = (
+            (params.get("_meta") or {}).get("antigravity", {}).get("systemPrompt", {}).get("append")
+        )
+        sessions[sid] = {"turn": 0, "sys_append": sys_append}
+        send({"jsonrpc": "2.0", "id": rid, "result": result_for(sid)})
+        return
+
+    if method == "session/prompt":
+        sid = params.get("sessionId")
+        sess = sessions.get(sid)
+        if not sess:
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "unknown session"}})
+            return
+        sess["turn"] += 1
+        turn = sess["turn"]
+        has_sys_tag = any(
+            b.get("type") == "text" and "<system_instructions>" in (b.get("text") or "")
+            for b in (params.get("prompt") or [])
+        )
+        # Emit two reasoning chunks like real AGY (multi-step thinking within a single turn).
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "agent_thought_chunk",
+                       "content": {"type": "text", "text": f"Thought A for turn {turn}.\n\n"}},
+        }})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "agent_thought_chunk",
+                       "content": {"type": "text", "text": f"Thought B for turn {turn}.\n\n"}},
+        }})
+        reply = f"sid={sid} turn={turn} sys_append={sess.get('sys_append')} has_sys_tag={str(has_sys_tag).lower()}"
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "agent_message_chunk",
+                       "content": {"type": "text", "text": reply}},
+        }})
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        return
+
+    if method == "session/close":
+        sessions.pop(params.get("sessionId"), None)
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+        return
+
+    send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"unknown method {method}"}})
+
+for raw_line in sys.stdin:
+    raw_line = raw_line.strip()
+    if not raw_line:
+        continue
+    try:
+        msg = json.loads(raw_line)
+    except Exception:
+        continue
+    handle(msg)
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_nested_meta_system_prompt_reasoning_session_reuse_and_oversized_400() {
+    let root = std::env::temp_dir().join(format!(
+        "acpbox-e2e-nested-reasoning-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).expect("create shared home dir");
+
+    let gw = start_gateway(&home, MOCK_AGY_NESTED_META_AGENT_PY, |_| {}).await;
+
+    // Turn 1 (streaming): verify nested `agentCapabilities._meta.antigravity.systemPrompt.append`
+    // is detected and used instead of `<system_instructions>`, and capture streamed reasoning + content.
+    let turn1_body = json!({
+        "model": "mock-model",
+        "stream": true,
+        "messages": [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "First question"},
+        ],
+    });
+    let (status1, raw1) = post_chat(&gw, "", &turn1_body).await;
+    assert_eq!(status1, 200, "turn 1 failed: {raw1}");
+
+    let frames1 = sse_data(&raw1);
+    let mut reasoning1 = String::new();
+    let mut content1 = String::new();
+    for frame in &frames1 {
+        if let Some(delta) = frame
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("delta"))
+        {
+            if let Some(r) = delta.get("reasoning_content").and_then(Value::as_str) {
+                reasoning1.push_str(r);
+            }
+            if let Some(c) = delta.get("content").and_then(Value::as_str) {
+                content1.push_str(c);
+            }
+        }
+    }
+    assert!(
+        content1.contains("sid=nested-sess-1 turn=1 sys_append=You are a helpful assistant. has_sys_tag=false"),
+        "expected native systemPrompt.append from nested agentCapabilities._meta, got: {content1}"
+    );
+    assert!(
+        reasoning1.contains("Thought A for turn 1") && reasoning1.contains("Thought B for turn 1"),
+        "missing streamed reasoning: {reasoning1}"
+    );
+
+    // Turn 2 (Zed-style): client prepends `reasoning1` + blank lines to assistant `content`.
+    // Must reuse `nested-sess-1` (`turn=2`) instead of spawning a fresh session!
+    let zed_assistant_1 = format!("{reasoning1}\n\n\n{content1}");
+    let turn2_body = json!({
+        "model": "mock-model",
+        "stream": true,
+        "messages": [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "First question"},
+            {"role": "assistant", "content": zed_assistant_1},
+            {"role": "user", "content": "Second question"},
+        ],
+    });
+    let (status2, raw2) = post_chat(&gw, "", &turn2_body).await;
+    assert_eq!(status2, 200, "turn 2 failed: {raw2}");
+    let mut reasoning2 = String::new();
+    let mut content2 = String::new();
+    for frame in &sse_data(&raw2) {
+        if let Some(delta) = frame
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("delta"))
+        {
+            if let Some(r) = delta.get("reasoning_content").and_then(Value::as_str) {
+                reasoning2.push_str(r);
+            }
+            if let Some(c) = delta.get("content").and_then(Value::as_str) {
+                content2.push_str(c);
+            }
+        }
+    }
+    assert!(
+        content2.contains("sid=nested-sess-1 turn=2"),
+        "expected turn 2 to reuse nested-sess-1 despite prepended reasoning, got: {content2}"
+    );
+
+    // Oversized follow-up (> 190,000 bytes) must return HTTP 400 with `context_length_exceeded`
+    // and leave the live session intact for a subsequent normal turn.
+    let zed_assistant_2 = format!("{reasoning2}\n\n\n{content2}");
+    let huge_msg = "x".repeat(acpbox_gateway::prompt::MAX_ACP_PROMPT_TEXT_BYTES + 1024);
+    let oversized_delta_body = json!({
+        "model": "mock-model",
+        "messages": [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "First question"},
+            {"role": "assistant", "content": zed_assistant_1},
+            {"role": "user", "content": "Second question"},
+            {"role": "assistant", "content": zed_assistant_2},
+            {"role": "user", "content": huge_msg},
+        ],
+    });
+    let (status_big, raw_big) = post_chat(&gw, "", &oversized_delta_body).await;
+    assert_eq!(status_big, 400, "expected 400 for oversized delta prompt: {raw_big}");
+    let err_big: Value = serde_json::from_str(&raw_big).expect("error json");
+    assert_eq!(err_big["error"]["code"], json!("context_length_exceeded"));
+    assert_eq!(err_big["error"]["type"], json!("invalid_request_error"));
+    assert!(
+        err_big["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("192,000")),
+        "error message should explain AGY truncation limit: {raw_big}"
+    );
+
+    // Turn 3 (normal size): the live session must STILL be intact and continue at turn=3!
+    let turn3_body = json!({
+        "model": "mock-model",
+        "messages": [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "First question"},
+            {"role": "assistant", "content": zed_assistant_1},
+            {"role": "user", "content": "Second question"},
+            {"role": "assistant", "content": zed_assistant_2},
+            {"role": "user", "content": "Third question"},
+        ],
+    });
+    let (status3, raw3) = post_chat(&gw, "", &turn3_body).await;
+    assert_eq!(status3, 200, "turn 3 failed after 400 rejection: {raw3}");
+    assert!(
+        raw3.contains("sid=nested-sess-1 turn=3"),
+        "expected turn 3 to still reuse nested-sess-1, got: {raw3}"
+    );
+
+    // Oversized fresh-session replay (mismatched history > 190,000 bytes) must also return 400
+    // with an error explaining that history replay would be truncated.
+    let huge_history = "h".repeat(acpbox_gateway::prompt::MAX_ACP_PROMPT_TEXT_BYTES + 1024);
+    let oversized_replay_body = json!({
+        "model": "mock-model",
+        "messages": [
+            {"role": "user", "content": huge_history},
+            {"role": "assistant", "content": "old reply"},
+            {"role": "user", "content": "latest question"},
+        ],
+    });
+    let (status_replay, raw_replay) = post_chat(&gw, "", &oversized_replay_body).await;
+    assert_eq!(
+        status_replay, 400,
+        "expected 400 for oversized fresh replay: {raw_replay}"
+    );
+    let err_replay: Value = serde_json::from_str(&raw_replay).expect("replay error json");
+    assert_eq!(err_replay["error"]["code"], json!("context_length_exceeded"));
+    assert!(
+        err_replay["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("replayed into a fresh session")),
+        "expected replay explanation in error message: {raw_replay}"
+    );
+
+    gw.sessions.shutdown_all().await;
+    std::fs::remove_dir_all(&root).ok();
+}
