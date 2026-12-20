@@ -176,6 +176,9 @@ def handle_prompt(req_id, params):
             "method": "tools/call",
             "params": {"name": "list_directory", "arguments": {"path": "backend"}}
         })
+        if sid in cancelled_sessions:
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
+            return
         listing = res1["result"]["content"][0]["text"]
 
         _, res2 = mcp_post(mcp_url, {
@@ -184,6 +187,9 @@ def handle_prompt(req_id, params):
             "method": "tools/call",
             "params": {"name": "read_file", "arguments": {"path": f"backend/{listing.splitlines()[0]}"}}
         })
+        if sid in cancelled_sessions:
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
+            return
         file_content = res2["result"]["content"][0]["text"]
 
         send({
@@ -258,6 +264,9 @@ def handle_prompt(req_id, params):
             "method": "tools/call",
             "params": {"name": tool_names[0], "arguments": {"query": "status"}}
         })
+        if sid in cancelled_sessions:
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
+            return
         ans = r["result"]["content"][0]["text"]
         send({
             "jsonrpc": "2.0",
@@ -1405,6 +1414,155 @@ async fn rejects_unknown_or_leaked_tool_name_in_tools_call() {
         .as_str()
         .unwrap()
         .contains("not available in the active session"));
+
+    h.sessions.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovers_abandoned_tool_session_on_same_acp_session_after_client_crash() {
+    let h = TestHarness::start_with_options(300, 1, 2, 1800).await;
+
+    // Step 1: Start a chained tool session -> returns tool_call #1 (`list_directory`).
+    let mut messages = vec![
+        json!({"role": "system", "content": "Be concise."}),
+        json!({"role": "user", "content": "CHAIN_TOOLS inspect backend"}),
+    ];
+    let (s1, r1) = h
+        .post_json(
+            "/v1/chat/completions",
+            json!({
+                "model": "claude-sonnet-5-5-high",
+                "messages": messages,
+                "tools": sample_tools(),
+            }),
+        )
+        .await;
+    assert_eq!(s1, 200);
+    assert_eq!(r1["choices"][0]["finish_reason"], "tool_calls");
+    let call_id_1 = r1["choices"][0]["message"]["tool_calls"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Step 2: Return tool result #1 -> session advances and suspends on tool_call #2 (`read_file`).
+    messages.push(r1["choices"][0]["message"].clone());
+    messages.push(json!({
+        "role": "tool",
+        "tool_call_id": call_id_1,
+        "content": "main.rs\n",
+    }));
+    let (s2, r2) = h
+        .post_json(
+            "/v1/chat/completions",
+            json!({
+                "model": "claude-sonnet-5-5-high",
+                "messages": messages,
+                "tools": sample_tools(),
+            }),
+        )
+        .await;
+    assert_eq!(s2, 200);
+    assert_eq!(r2["choices"][0]["finish_reason"], "tool_calls");
+    assert_eq!(
+        r2["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        "read_file"
+    );
+
+    // Step 3: Simulate client crash! Client restarts and sends a follow-up ("c") with
+    // the exact prefix up through tool result #1, WITHOUT tool_call #2 or its result.
+    messages.push(json!({"role": "user", "content": "c"}));
+    let (s3, r3) = h
+        .post_json(
+            "/v1/chat/completions",
+            json!({
+                "model": "claude-sonnet-5-5-high",
+                "messages": messages,
+                "tools": sample_tools(),
+            }),
+        )
+        .await;
+    assert_eq!(s3, 200, "crash recovery failed: {r3}");
+    assert_eq!(r3["choices"][0]["finish_reason"], "stop");
+    let reply3 = r3["choices"][0]["message"]["content"].as_str().unwrap();
+    assert!(
+        reply3.contains("sid=acp-sess-1")
+            && reply3.contains("turn=2")
+            && reply3.contains("hist=False")
+            && reply3.contains("cancelled=1"),
+        "expected in-place cancel + delta recovery on acp-sess-1 without history replay, got: {reply3}"
+    );
+    assert_eq!(
+        h.sessions.workers().len(),
+        1,
+        "must reuse worker-0 instead of spawning a dynamic worker"
+    );
+
+    // Step 4: Subsequent normal turn must continue seamlessly on the same acp-sess-1 (turn=3).
+    messages.push(json!({"role": "assistant", "content": reply3}));
+    messages.push(json!({"role": "user", "content": "follow up after recovery"}));
+    let (s4, r4) = h
+        .post_json(
+            "/v1/chat/completions",
+            json!({
+                "model": "claude-sonnet-5-5-high",
+                "messages": messages,
+                "tools": sample_tools(),
+            }),
+        )
+        .await;
+    assert_eq!(s4, 200);
+    let reply4 = r4["choices"][0]["message"]["content"].as_str().unwrap();
+    assert!(
+        reply4.contains("sid=acp-sess-1")
+            && reply4.contains("turn=3")
+            && reply4.contains("hist=False"),
+        "expected turn 3 on same acp-sess-1 after recovery, got: {reply4}"
+    );
+
+    h.sessions.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovers_abandoned_tool_session_on_exact_client_retry() {
+    let h = TestHarness::start_with_options(300, 1, 2, 1800).await;
+
+    // Suspend on SINGLE_TOOL.
+    let messages = vec![json!({"role": "user", "content": "SINGLE_TOOL check"})];
+    let (s1, r1) = h
+        .post_json(
+            "/v1/chat/completions",
+            json!({
+                "model": "claude-sonnet-5-5-high",
+                "messages": messages,
+                "tools": sample_tools(),
+            }),
+        )
+        .await;
+    assert_eq!(s1, 200);
+    assert_eq!(r1["choices"][0]["finish_reason"], "tool_calls");
+
+    // Client retries the exact same request without appending any new user message.
+    let (s2, r2) = h
+        .post_json(
+            "/v1/chat/completions",
+            json!({
+                "model": "claude-sonnet-5-5-high",
+                "messages": messages,
+                "tools": sample_tools(),
+            }),
+        )
+        .await;
+    assert_eq!(s2, 200, "exact retry recovery failed: {r2}");
+    assert_eq!(r2["choices"][0]["finish_reason"], "stop");
+    let reply2 = r2["choices"][0]["message"]["content"].as_str().unwrap();
+    assert!(
+        reply2.contains("sid=acp-sess-1")
+            && reply2.contains("turn=2")
+            && reply2.contains("hist=False")
+            && reply2.contains("cancelled=1"),
+        "expected exact retry to cancel and continue acp-sess-1, got: {reply2}"
+    );
+    assert_eq!(h.sessions.workers().len(), 1);
 
     h.sessions.shutdown_all().await;
 }

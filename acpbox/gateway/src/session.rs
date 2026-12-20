@@ -30,6 +30,7 @@ use crate::session_store::{ArchivedSessionMeta, SessionStore};
 
 const PARALLEL_TOOL_COALESCE_WINDOW: Duration = Duration::from_millis(25);
 const PARALLEL_TOOL_COALESCE_MAX: Duration = Duration::from_millis(150);
+const ABANDONED_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_OBJECTS: usize = 256;
 
 fn resolve_base_home(acp_config: &AcpConfig) -> PathBuf {
@@ -359,6 +360,7 @@ pub struct SessionTurnState {
     pub prompt_task: Option<JoinHandle<()>>,
     pub event_rx: mpsc::UnboundedReceiver<PromptEvent>,
     pub inflight_calls: HashMap<String, oneshot::Sender<McpToolResult>>,
+    pub suspended_fingerprints: Vec<String>,
     pub committed_fingerprints: Vec<String>,
     pub committed_last_reasoning: Option<String>,
     pub last_usage: Usage,
@@ -964,6 +966,16 @@ impl SessionManager {
             return Ok(prepared);
         }
 
+        // 1b. If the client crashed/restarted mid-tool-call and sent a follow-up or retry
+        // without the lost tool_call_id, cancel the stalled prompt and recover on the same
+        // live ACP session (or close it cleanly to free the worker if cancel times out).
+        if let Some(prepared) = self
+            .try_recover_abandoned_tool_session(&input, &incoming_fingerprints)
+            .await?
+        {
+            return Ok(prepared);
+        }
+
         // 2. Check if an idle existing session matches the committed prefix and MCP tool definitions.
         if let Some(prepared) = self
             .try_continue_idle_session(&input, &incoming_fingerprints)
@@ -1060,6 +1072,7 @@ impl SessionManager {
 
         session.touch();
         session.set_mcp_tools(input.mcp_tools.clone());
+        turn.suspended_fingerprints.clear();
 
         // Deliver all matching tool outputs to their suspended oneshot channels.
         for msg in &input.messages {
@@ -1107,6 +1120,189 @@ impl SessionManager {
             step_timeout: self.turn_timeout,
             guard,
         }))
+    }
+
+    /// Detect a live ACP session that suspended on MCP tool call(s) which the client never
+    /// returned (e.g. client crash/restart), cancel the stalled prompt, unblock its MCP
+    /// handler, and continue the conversation on the same live ACP session with only the delta.
+    ///
+    /// If cancellation fails or times out, the orphaned session is closed immediately so its
+    /// worker slot is freed before falling through to fresh-session creation.
+    async fn try_recover_abandoned_tool_session(
+        self: &Arc<Self>,
+        input: &TurnInput<'_>,
+        incoming_fingerprints: &[String],
+    ) -> Result<Option<PreparedTurn>, ApiError> {
+        let mut candidates: Vec<Arc<SessionState>> = self
+            .sessions
+            .read()
+            .map(|map| map.values().filter(|s| !s.is_closed()).cloned().collect())
+            .unwrap_or_default();
+
+        candidates.sort_by(|a, b| {
+            let a_key_match = input.session_key.is_some() && a.session_key == input.session_key;
+            let b_key_match = input.session_key.is_some() && b.session_key == input.session_key;
+            b_key_match
+                .cmp(&a_key_match)
+                .then_with(|| b.last_active_ms().cmp(&a.last_active_ms()))
+        });
+
+        for candidate in candidates {
+            if let Some(ref req_key) = input.session_key {
+                if candidate.session_key.as_ref().is_some_and(|k| k != req_key) {
+                    continue;
+                }
+            } else if candidate.session_key.is_some() {
+                continue;
+            }
+
+            if candidate.mcp_tools() != input.mcp_tools {
+                continue;
+            }
+            if candidate.agent.is_dead().await {
+                continue;
+            }
+
+            let Ok(mut turn) = Arc::clone(&candidate.turn).try_lock_owned() else {
+                continue;
+            };
+            if turn.inflight_calls.is_empty() || turn.suspended_fingerprints.is_empty() {
+                continue;
+            }
+            if !turn
+                .suspended_fingerprints
+                .iter()
+                .any(|fp| !fp.starts_with("sys:"))
+            {
+                continue;
+            }
+            if !incoming_fingerprints.starts_with(&turn.suspended_fingerprints) {
+                continue;
+            }
+
+            let suspended_len = turn.suspended_fingerprints.len();
+            let retry_msg;
+            let delta_slice: &[NormalizedMessage] = if suspended_len < input.messages.len() {
+                &input.messages[suspended_len..]
+            } else {
+                retry_msg = [NormalizedMessage::User {
+                    text: "The previous tool call was interrupted before completing. Continue from where you left off."
+                        .to_string(),
+                    attachments: Vec::new(),
+                }];
+                &retry_msg
+            };
+
+            let delta_blocks = build_delta_acp_blocks_with_options(
+                delta_slice,
+                !input.mcp_tools.is_empty(),
+                input.tool_choice,
+                input.parallel_tool_calls,
+                input.response_format,
+            );
+            validate_acp_prompt_size(&delta_blocks, false)?;
+
+            let acp_sid = candidate.acp_session_id();
+            let mcp_id = candidate.mcp_id().to_string();
+            let abandoned_calls = turn.inflight_calls.len();
+            tracing::info!(
+                mcp_session = %mcp_id,
+                acp_session = %acp_sid,
+                abandoned_calls,
+                "recovering suspended ACP session after abandoned tool call"
+            );
+
+            // 1. Tell the ACP agent to cancel the stalled prompt BEFORE unblocking MCP tool
+            //    calls so it does not kick off a new LLM generation on the cancelled step.
+            let cancel_res = if !acp_sid.is_empty() {
+                candidate.agent.session_cancel(&acp_sid).await
+            } else {
+                Err(anyhow!("missing ACP session id"))
+            };
+
+            // 2. Unblock any suspended MCP `tools/call` HTTP handlers immediately.
+            for (call_id, tx) in turn.inflight_calls.drain() {
+                self.unregister_inflight_call(&call_id);
+                let _ = tx.send(McpToolResult::text(
+                    "Tool call was cancelled because the client disconnected or crashed before returning a result.",
+                    true,
+                ));
+            }
+            turn.suspended_fingerprints.clear();
+
+            // 3. Wait briefly for the cancelled `session/prompt` task to settle.
+            let settled = if let Some(mut handle) = turn.prompt_task.take() {
+                match tokio::time::timeout(ABANDONED_CANCEL_TIMEOUT, &mut handle).await {
+                    Ok(_) => true,
+                    Err(_) => {
+                        handle.abort();
+                        false
+                    }
+                }
+            } else {
+                true
+            };
+            turn.prompt_active = false;
+
+            if cancel_res.is_err() || !settled || candidate.agent.is_dead().await {
+                tracing::warn!(
+                    mcp_session = %mcp_id,
+                    acp_session = %acp_sid,
+                    cancel_ok = cancel_res.is_ok(),
+                    settled,
+                    "abandoned tool session did not cancel cleanly; closing orphaned session to free worker"
+                );
+                drop(turn);
+                self.close_and_remove_session(&mcp_id, true).await;
+                return Ok(None);
+            }
+
+            // 4. Reuse the same live ACP session with only the delta messages.
+            candidate.touch();
+            warn_unsupported_attachments(candidate.agent.capabilities(), delta_slice);
+            if !input.mcp_tools.is_empty() {
+                candidate.worker.acquire_turn_slot(&candidate).await;
+            }
+            if !input.model.is_empty() && turn.current_model != input.model {
+                let meta = candidate
+                    .acp_meta
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                candidate
+                    .agent
+                    .select_model(&acp_sid, &meta, input.model, Duration::from_secs(15))
+                    .await;
+                turn.current_model = input.model.to_string();
+            }
+            if let Some(effort) = input.reasoning_effort {
+                let meta = candidate
+                    .acp_meta
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                candidate
+                    .agent
+                    .select_thought_level(&acp_sid, &meta, effort, Duration::from_secs(15))
+                    .await;
+            }
+
+            turn.last_usage = Usage::default();
+            spawn_prompt_on_session(&candidate, &mut turn, delta_blocks);
+
+            let guard = ActiveStepGuard::new(Arc::clone(self), mcp_id);
+            return Ok(Some(PreparedTurn {
+                sessions: Arc::clone(self),
+                session: candidate,
+                turn,
+                incoming_fingerprints: incoming_fingerprints.to_vec(),
+                trailing_followup: None,
+                step_timeout: self.turn_timeout,
+                guard,
+            }));
+        }
+
+        Ok(None)
     }
 
     async fn try_continue_idle_session(
@@ -1339,6 +1535,7 @@ impl SessionManager {
                     prompt_task: None,
                     event_rx: dummy_rx,
                     inflight_calls: HashMap::new(),
+                    suspended_fingerprints: Vec::new(),
                     committed_fingerprints: parent_committed,
                     committed_last_reasoning: parent_reasoning,
                     last_usage: Usage::default(),
@@ -1491,6 +1688,7 @@ impl SessionManager {
                 prompt_task: None,
                 event_rx: dummy_rx,
                 inflight_calls: HashMap::new(),
+                suspended_fingerprints: Vec::new(),
                 committed_fingerprints: meta.committed_fingerprints.clone(),
                 committed_last_reasoning: meta.last_assistant_reasoning.clone(),
                 last_usage: Usage::default(),
@@ -1637,6 +1835,7 @@ impl SessionManager {
                 prompt_task: None,
                 event_rx: dummy_rx,
                 inflight_calls: HashMap::new(),
+                suspended_fingerprints: Vec::new(),
                 committed_fingerprints: Vec::new(),
                 committed_last_reasoning: None,
                 last_usage: Usage::default(),
@@ -1810,6 +2009,7 @@ impl SessionManager {
 
         if let Ok(mut turn) = session.turn.try_lock() {
             turn.inflight_calls.clear();
+            turn.suspended_fingerprints.clear();
             turn.prompt_active = false;
             if let Some(handle) = turn.prompt_task.take() {
                 handle.abort();
@@ -2261,6 +2461,9 @@ impl PreparedTurn {
                 Err(_) => break,
             }
         }
+        if !items.is_empty() && !self.turn.inflight_calls.is_empty() {
+            self.turn.suspended_fingerprints = self.incoming_fingerprints.clone();
+        }
         items
     }
 
@@ -2287,6 +2490,7 @@ impl PreparedTurn {
     ) {
         self.turn.prompt_active = false;
         self.turn.prompt_task = None;
+        self.turn.suspended_fingerprints.clear();
         self.guard.disarm();
         self.session.touch();
         self.session
