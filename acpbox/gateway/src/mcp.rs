@@ -695,32 +695,56 @@ pub struct WorkerMcpConfig {
     pub config_path: std::path::PathBuf,
 }
 
+/// Returns `true` when the symlink target already points at `src`: either the
+/// raw target equals `src`, or a relative target equals `src` after being
+/// resolved against `dst`'s parent directory, or both canonicalize to the same
+/// location (when they exist). No check requires `src` to exist, so dangling
+/// symlinks are recognized idempotently.
+#[cfg(unix)]
+fn symlink_points_to_src(
+    src: &std::path::Path,
+    target: &std::path::Path,
+    dst: &std::path::Path,
+) -> bool {
+    if src == target {
+        return true;
+    }
+    let resolved: std::path::PathBuf = if target.is_absolute() {
+        target.to_path_buf()
+    } else if let Some(parent) = dst.parent() {
+        parent.join(target)
+    } else {
+        target.to_path_buf()
+    };
+    if src == resolved {
+        return true;
+    }
+    matches!(
+        (std::fs::canonicalize(src), std::fs::canonicalize(&resolved)),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
 #[cfg(unix)]
 fn ensure_symlink(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
     use std::os::unix::fs::symlink;
 
     if let Ok(meta) = std::fs::symlink_metadata(dst) {
         if !meta.file_type().is_symlink() {
+            // A real file or directory already occupies `dst`; leave it in place.
             return Ok(());
         }
         let target = std::fs::read_link(dst)?;
-        let resolved = if target.is_absolute() {
-            target
-        } else if let Some(parent) = dst.parent() {
-            parent.join(target)
-        } else {
-            target
-        };
-        let matches = match (std::fs::canonicalize(src), std::fs::canonicalize(&resolved)) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => src == resolved,
-        };
-        if matches {
+        if symlink_points_to_src(src, &target, dst) {
             return Ok(());
         }
         std::fs::remove_file(dst)?;
     }
 
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed creating parent directory for symlink {dst:?}"))?;
+    }
     symlink(src, dst).with_context(|| format!("failed creating symlink: {dst:?} -> {src:?}"))?;
     Ok(())
 }
@@ -1264,6 +1288,87 @@ mod tests {
         );
         // Worker mcp_config.json stays intact.
         assert!(cfg.config_path.is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_symlink_is_idempotent_for_dangling_and_existing_src() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "acpbox-ensure-symlink-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Dangling symlink (src does not exist yet): repeated calls must keep
+        // the existing link instead of removing and recreating it.
+        let dangling_src = tmp.join("not-created-yet");
+        let dangling_dst = tmp.join("dangling-link");
+        symlink(&dangling_src, &dangling_dst).unwrap();
+        let ino_before = std::fs::symlink_metadata(&dangling_dst).unwrap().ino();
+        let target_before = std::fs::read_link(&dangling_dst).unwrap();
+        ensure_symlink(&dangling_src, &dangling_dst).unwrap();
+        ensure_symlink(&dangling_src, &dangling_dst).unwrap();
+        assert!(!dangling_src.exists());
+        assert_eq!(std::fs::read_link(&dangling_dst).unwrap(), target_before);
+        assert_eq!(
+            std::fs::symlink_metadata(&dangling_dst).unwrap().ino(),
+            ino_before,
+            "dangling symlink must not be removed and recreated"
+        );
+
+        // Dangling symlink with a relative target resolved via dst's parent.
+        let rel_src = tmp.join("nested").join("real-later");
+        let rel_dst = tmp.join("nested").join("link");
+        std::fs::create_dir_all(rel_dst.parent().unwrap()).unwrap();
+        symlink("real-later", &rel_dst).unwrap();
+        ensure_symlink(&rel_src, &rel_dst).unwrap();
+        ensure_symlink(&rel_src, &rel_dst).unwrap();
+        assert_eq!(
+            std::fs::read_link(&rel_dst).unwrap(),
+            std::path::PathBuf::from("real-later")
+        );
+
+        // Existing src: first call creates the symlink, second call is a no-op.
+        let real_src = tmp.join("real-src");
+        std::fs::create_dir_all(&real_src).unwrap();
+        let real_dst = tmp.join("real-link");
+        ensure_symlink(&real_src, &real_dst).unwrap();
+        let ino_real = std::fs::symlink_metadata(&real_dst).unwrap().ino();
+        ensure_symlink(&real_src, &real_dst).unwrap();
+        assert!(std::fs::symlink_metadata(&real_dst)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::canonicalize(&real_dst).unwrap(),
+            std::fs::canonicalize(&real_src).unwrap()
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&real_dst).unwrap().ino(),
+            ino_real
+        );
+
+        // Matching via canonicalize when both exist but the link target is an
+        // alias (symlink to a symlink) of src.
+        let alias = tmp.join("alias-link");
+        symlink(&real_src, &alias).unwrap();
+        let alias_dst = tmp.join("alias-dst");
+        symlink(&alias, &alias_dst).unwrap();
+        let ino_alias_dst = std::fs::symlink_metadata(&alias_dst).unwrap().ino();
+        ensure_symlink(&real_src, &alias_dst).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&alias_dst).unwrap(),
+            std::fs::canonicalize(&real_src).unwrap()
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&alias_dst).unwrap().ino(),
+            ino_alias_dst,
+            "alias symlink must not be removed and recreated"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
