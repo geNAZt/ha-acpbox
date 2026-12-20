@@ -1298,6 +1298,9 @@ async fn responses_handler(
                     PromptEvent::TextDelta(chunk) => {
                         let delta_ev = json!({
                             "type": "response.output_text.delta",
+                            "response_id": stream_response_id.clone(),
+                            "output_index": 0,
+                            "content_index": 0,
                             "delta": chunk,
                         });
                         if send_sse_chunk(
@@ -1318,6 +1321,7 @@ async fn responses_handler(
                     PromptEvent::ReasoningDelta(chunk) => {
                         let delta_ev = json!({
                             "type": "response.reasoning_summary_text.delta",
+                            "response_id": stream_response_id.clone(),
                             "delta": chunk,
                         });
                         if send_sse_chunk(
@@ -1414,6 +1418,9 @@ async fn responses_handler(
                         full_text.push_str(&chunk);
                         let delta_ev = json!({
                             "type": "response.output_text.delta",
+                            "response_id": stream_response_id.clone(),
+                            "output_index": 0,
+                            "content_index": 0,
                             "delta": chunk,
                         });
                         if send_sse_chunk(
@@ -1438,6 +1445,7 @@ async fn responses_handler(
                         reasoning_text.push_str(&chunk);
                         let delta_ev = json!({
                             "type": "response.reasoning_summary_text.delta",
+                            "response_id": stream_response_id.clone(),
                             "delta": chunk,
                         });
                         if send_sse_chunk(
@@ -1469,6 +1477,9 @@ async fn responses_handler(
                             full_text.push_str(&extra_text);
                             let delta_ev = json!({
                                 "type": "response.output_text.delta",
+                                "response_id": stream_response_id.clone(),
+                                "output_index": 0,
+                                "content_index": 0,
                                 "delta": extra_text,
                             });
                             if send_sse_chunk(
