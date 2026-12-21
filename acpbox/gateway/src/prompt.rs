@@ -1189,7 +1189,7 @@ pub fn build_delta_acp_blocks_with_tool_transition(
             blocks.push(text_block(text.clone()));
         }
     } else {
-        for msg in non_system {
+        for msg in &non_system {
             match msg {
                 NormalizedMessage::User { text, attachments } => {
                     for att in attachments {
@@ -1205,6 +1205,13 @@ pub fn build_delta_acp_blocks_with_tool_transition(
                     }
                 }
             }
+        }
+        if matches!(non_system.last(), Some(NormalizedMessage::Tool { .. })) {
+            blocks.push(text_block(
+                "Continue the assistant response using the tool result(s) above. \
+                 Do not re-run tool calls whose results are already provided above."
+                    .to_string(),
+            ));
         }
     }
 
@@ -2022,6 +2029,70 @@ mod tests {
             .join("\n");
         assert!(text_on.contains(MCP_SERVER_NAME));
         assert!(text_on.contains("schedule/timer"));
+    }
+
+    #[test]
+    fn delta_blocks_append_tool_result_continuation_when_ending_in_tool() {
+        let delta_tool_end = vec![
+            NormalizedMessage::User {
+                text: "yes".into(),
+                attachments: vec![],
+            },
+            NormalizedMessage::Assistant {
+                text: "Launching subagent".into(),
+                tool_calls: vec![ToolCallItem {
+                    id: "call_1".into(),
+                    kind: "function".into(),
+                    function: ToolCallFunction {
+                        name: "spawn_agent".into(),
+                        arguments: "{}".into(),
+                    },
+                }],
+            },
+            NormalizedMessage::Tool {
+                tool_call_id: "call_1".into(),
+                name: Some("spawn_agent".into()),
+                text_summary: "Root cause found".into(),
+                result: McpToolResult::text("Root cause found", false),
+            },
+        ];
+        let blocks = build_delta_acp_blocks_with_tool_transition(
+            &delta_tool_end,
+            true,
+            true,
+            None,
+            None,
+            None,
+        );
+        let joined: String = blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("Root cause found"));
+        assert!(joined.contains("Do not re-run tool calls whose results are already provided"));
+
+        // If a user message follows the tool result, no boilerplate continuation is appended.
+        let mut delta_user_end = delta_tool_end;
+        delta_user_end.push(NormalizedMessage::User {
+            text: "Continue where you left off".into(),
+            attachments: vec![],
+        });
+        let blocks2 = build_delta_acp_blocks_with_tool_transition(
+            &delta_user_end,
+            true,
+            true,
+            None,
+            None,
+            None,
+        );
+        let joined2: String = blocks2
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined2.contains("Continue where you left off"));
+        assert!(!joined2.contains("Do not re-run tool calls"));
     }
 
     #[test]

@@ -1136,7 +1136,7 @@ async fn responses_handler(
             match cancel_rx.changed().await {
                 Ok(()) if *cancel_rx.borrow_and_update() => {
                     cancel_sessions
-                        .close_and_remove_session(&cancel_mcp_id, true)
+                        .close_and_remove_session_with_archive(&cancel_mcp_id, true, true)
                         .await;
                     break;
                 }

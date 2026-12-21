@@ -492,9 +492,11 @@ impl Drop for ActiveStepGuard {
             tokio::spawn(async move {
                 tracing::info!(
                     mcp_session = %mcp_id,
-                    "HTTP client disconnected mid-turn; cancelling ACP prompt and closing temporary session"
+                    "HTTP client disconnected mid-turn; cancelling ACP prompt and closing session (preserving committed checkpoint if any)"
                 );
-                sessions.close_and_remove_session(&mcp_id, true).await;
+                sessions
+                    .close_and_remove_session_with_archive(&mcp_id, true, true)
+                    .await;
             });
         }
     }
@@ -1189,7 +1191,8 @@ impl SessionManager {
             return Ok(None);
         };
         if session.agent.is_dead().await {
-            self.close_and_remove_session(&mcp_id, false).await;
+            self.close_and_remove_session_with_archive(&mcp_id, false, true)
+                .await;
             return Ok(None);
         }
 
@@ -1399,7 +1402,8 @@ impl SessionManager {
                     "abandoned tool session did not cancel cleanly; closing orphaned session to free worker"
                 );
                 drop(turn);
-                self.close_and_remove_session(&mcp_id, true).await;
+                self.close_and_remove_session_with_archive(&mcp_id, true, true)
+                    .await;
                 return Ok(None);
             }
 
@@ -2122,36 +2126,7 @@ impl SessionManager {
             return;
         }
 
-        // Snapshot metadata for archival while the session is still intact (only when idle and TTL configured).
-        let mut archive_meta: Option<ArchivedSessionMeta> = None;
-        let acp_sid_for_archive = session.acp_session_id();
-        if archive && !self.session_ttl.is_zero() && !acp_sid_for_archive.is_empty() {
-            if let Ok(turn) = session.turn.try_lock() {
-                let idle = !turn.prompt_active
-                    && turn.inflight_calls.is_empty()
-                    && !turn.committed_fingerprints.is_empty();
-                if idle {
-                    let tools = session.tools.read().map(|g| g.clone()).unwrap_or_default();
-                    archive_meta = Some(ArchivedSessionMeta {
-                        acp_session_id: acp_sid_for_archive,
-                        session_key: session.session_key.clone(),
-                        tools,
-                        committed_fingerprints: turn.committed_fingerprints.clone(),
-                        last_assistant_reasoning: turn.committed_last_reasoning.clone(),
-                        current_model: turn.current_model.clone(),
-                        cwd: self.acp_config.workspace.clone(),
-                        last_active_ms: session.last_active_ms(),
-                        archived_at_ms: now_millis(),
-                    });
-                }
-            }
-        }
-
-        session
-            .worker
-            .active_sessions
-            .fetch_sub(1, Ordering::Relaxed);
-
+        // Stop new events from arriving and wake readers waiting on event_rx.
         if let Ok(mut tx_guard) = session.event_tx.lock() {
             *tx_guard = None;
         }
@@ -2161,19 +2136,69 @@ impl SessionManager {
             call_map.retain(|_, sid| sid != mcp_id);
         }
 
-        if let Ok(mut turn) = session.turn.try_lock() {
+        // Snapshot metadata for archival at the last committed checkpoint whenever at least one
+        // turn was previously committed — even if the current turn was suspended on a slow tool
+        // call or cancelled mid-flight — so long conversations are never lost on reap/cancel/error.
+        let mut archive_meta: Option<ArchivedSessionMeta> = None;
+        let mut prompt_task_to_join: Option<tokio::task::JoinHandle<()>> = None;
+        let acp_sid_for_archive = session.acp_session_id();
+
+        if let Ok(mut turn) =
+            tokio::time::timeout(Duration::from_millis(500), session.turn.lock()).await
+        {
+            let was_prompt_active = turn.prompt_active || !turn.inflight_calls.is_empty();
+            if archive
+                && !self.session_ttl.is_zero()
+                && !acp_sid_for_archive.is_empty()
+                && !turn.committed_fingerprints.is_empty()
+            {
+                let tools = session.tools.read().map(|g| g.clone()).unwrap_or_default();
+                archive_meta = Some(ArchivedSessionMeta {
+                    acp_session_id: acp_sid_for_archive,
+                    session_key: session.session_key.clone(),
+                    tools,
+                    committed_fingerprints: turn.committed_fingerprints.clone(),
+                    last_assistant_reasoning: turn.committed_last_reasoning.clone(),
+                    current_model: turn.current_model.clone(),
+                    cwd: self.acp_config.workspace.clone(),
+                    last_active_ms: session.last_active_ms(),
+                    archived_at_ms: now_millis(),
+                });
+            }
+
+            // Unblock both in-flight and queued sibling MCP tool calls immediately so the agent
+            // does not stall waiting on orphaned HTTP tool responses.
             turn.inflight_calls.clear();
             turn.suspended_fingerprints.clear();
+            turn.event_rx.close();
+            while turn.event_rx.try_recv().is_ok() {}
             turn.prompt_active = false;
             if let Some(handle) = turn.prompt_task.take() {
-                handle.abort();
+                if archive_meta.is_some() && was_prompt_active && cancel_prompt {
+                    prompt_task_to_join = Some(handle);
+                } else {
+                    handle.abort();
+                }
             }
         }
+
+        session
+            .worker
+            .active_sessions
+            .fetch_sub(1, Ordering::Relaxed);
 
         let acp_sid = session.acp_session_id();
         if !acp_sid.is_empty() {
             if cancel_prompt {
                 let _ = session.agent.session_cancel(&acp_sid).await;
+            }
+            if let Some(mut handle) = prompt_task_to_join {
+                if tokio::time::timeout(Duration::from_secs(2), &mut handle)
+                    .await
+                    .is_err()
+                {
+                    handle.abort();
+                }
             }
             session.agent.session_close(&acp_sid).await;
         }
@@ -2655,8 +2680,11 @@ impl PreparedTurn {
         if self.sessions.session_ttl().is_zero() || final_assistant_text.is_none() {
             let sessions = Arc::clone(&self.sessions);
             let mcp_id = self.session.mcp_id().to_string();
+            let archive = !self.sessions.session_ttl().is_zero();
             tokio::spawn(async move {
-                sessions.close_and_remove_session(&mcp_id, false).await;
+                sessions
+                    .close_and_remove_session_with_archive(&mcp_id, false, archive)
+                    .await;
             });
         } else if let Some(reply_text) = final_assistant_text {
             let mut committed = self.incoming_fingerprints.clone();

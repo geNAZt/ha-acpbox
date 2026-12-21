@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use acpbox_gateway::app::{build_router, loopback_mcp_base_url};
 use acpbox_gateway::config::{AcpConfig, Config, GatewayConfig};
@@ -18,15 +19,44 @@ import json
 import sys
 import os
 import threading
+import time
+import urllib.request
 
 send_lock = threading.Lock()
 sessions = {}
 session_counter = 0
+cancel_events = {}
 
 def send(obj):
     with send_lock:
         sys.stdout.write(json.dumps(obj) + "\n")
         sys.stdout.flush()
+
+def mcp_url():
+    cfg_path = os.path.join(os.environ["HOME"], ".gemini", "config", "mcp_config.json")
+    try:
+        with open(cfg_path) as f:
+            cfg = json.load(f)
+        return cfg["mcpServers"]["client_tools"]["url"]
+    except Exception:
+        return None
+
+def invoke_mcp_tool(name, arguments):
+    url = mcp_url()
+    if not url:
+        return "no mcp url"
+    body = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
+    }).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.read().decode("utf-8")
+    except Exception as e:
+        return f"err:{e}"
 
 def conv_dir():
     base = os.path.join(os.environ["HOME"], ".gemini", "antigravity-cli", "conversations")
@@ -83,6 +113,15 @@ def handle(req):
         send({"jsonrpc": "2.0", "id": rid, "result": result_for(sid)})
         return
 
+    if method == "session/cancel":
+        sid = params.get("sessionId")
+        ev = cancel_events.get(sid)
+        if ev is not None:
+            ev.set()
+        if rid is not None:
+            send({"jsonrpc": "2.0", "id": rid, "result": {}})
+        return
+
     if method == "session/prompt":
         sid = params.get("sessionId")
         sess = sessions.get(sid)
@@ -95,23 +134,46 @@ def handle(req):
             if isinstance(b, dict) and b.get("type") == "text":
                 parts.append(str(b.get("text", "")))
         text = " ".join(p for p in parts if p)
-        sess["turn"] += 1
-        if text:
-            sess["history"].append(text)
-        persist(sid, sess)
-        mode = sess.get("restored_via", "new")
-        send({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": sid,
-                "update": {
-                    "sessionUpdate": "agent_message_chunk",
-                    "content": {"type": "text", "text": f"sid={sid} turn={sess['turn']} hist={len(sess['history'])} mode={mode}"},
+
+        def run_prompt():
+            ev = threading.Event()
+            cancel_events[sid] = ev
+            if "SLOW_WAIT" in text:
+                ev.wait(timeout=10.0)
+                if ev.is_set():
+                    persist(sid, sess)
+                    send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+                    return
+            if "CALL_MCP_TOOL" in text and "Do not re-run tool calls" not in text:
+                invoke_mcp_tool("spawn_agent", {"task": "audit"})
+                if ev.is_set():
+                    persist(sid, sess)
+                    send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+                    return
+            sess["turn"] += 1
+            if text:
+                sess["history"].append(text)
+            persist(sid, sess)
+            mode = sess.get("restored_via", "new")
+            has_cont = "Do not re-run tool calls" in text
+            has_result = "subagent findings" in text
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": f"sid={sid} turn={sess['turn']} hist={len(sess['history'])} mode={mode} cont={has_cont} res={has_result}",
+                        },
+                    },
                 },
-            },
-        })
-        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+            })
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+
+        threading.Thread(target=run_prompt, daemon=True).start()
         return
 
     if method == "session/close":
@@ -375,4 +437,160 @@ async fn restores_archived_session_via_session_load_without_leaking_replay() {
         !raw2.contains("REPLAY_SHOULD_NOT_LEAK"),
         "load replay leaked into turn 2 response: {raw2}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archives_committed_checkpoint_when_closed_while_suspended_on_tool_call() {
+    let root = std::env::temp_dir().join(format!(
+        "acpbox-e2e-suspended-archive-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).expect("create home");
+
+    let tools = json!([{
+        "type": "function",
+        "function": {
+            "name": "spawn_agent",
+            "description": "Spawn a subagent",
+            "parameters": {"type": "object", "properties": {"task": {"type": "string"}}}
+        }
+    }]);
+
+    // Gateway #1: Turn 1 commits cleanly; Turn 2 suspends on `spawn_agent` tool call.
+    let gw1 = start_gateway(&home, false).await;
+    let turn1_body = json!({
+        "model": "mock-model",
+        "tools": tools,
+        "messages": [{"role": "user", "content": "Hello alpha"}],
+    });
+    let (status1, raw1) = post_chat(&gw1, "suspended-restore-1", &turn1_body).await;
+    assert_eq!(status1, 200, "turn 1 failed: {raw1}");
+    let parsed1: Value = serde_json::from_str(&raw1).expect("turn 1 json");
+    let turn1_reply = parsed1["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(turn1_reply.contains("sid=acp-sess-1 turn=1"));
+
+    let turn2_body = json!({
+        "model": "mock-model",
+        "tools": tools,
+        "messages": [
+            {"role": "user", "content": "Hello alpha"},
+            {"role": "assistant", "content": turn1_reply},
+            {"role": "user", "content": "CALL_MCP_TOOL"},
+        ],
+    });
+    let (status2, raw2) = post_chat(&gw1, "suspended-restore-1", &turn2_body).await;
+    assert_eq!(status2, 200, "turn 2 (tool call) failed: {raw2}");
+    let parsed2: Value = serde_json::from_str(&raw2).expect("turn 2 json");
+    let assistant_tool_msg = parsed2["choices"][0]["message"].clone();
+    let call_id = assistant_tool_msg["tool_calls"][0]["id"]
+        .as_str()
+        .expect("expected tool call id")
+        .to_string();
+
+    // Simulate reaping / shutdown while suspended waiting for a long-running subagent tool call.
+    gw1.sessions.shutdown_all().await;
+
+    // Delete worker dirs so recovery MUST come from `.acpbox-sessions/`.
+    let workers_dir = home.join(".acpbox-workers");
+    if workers_dir.exists() {
+        std::fs::remove_dir_all(&workers_dir).expect("delete worker dirs");
+    }
+
+    // Gateway #2: client finally returns the tool result after the suspended session was reaped.
+    let gw2 = start_gateway(&home, false).await;
+    let turn3_body = json!({
+        "model": "mock-model",
+        "tools": tools,
+        "messages": [
+            {"role": "user", "content": "Hello alpha"},
+            {"role": "assistant", "content": turn1_reply},
+            {"role": "user", "content": "CALL_MCP_TOOL"},
+            assistant_tool_msg,
+            {"role": "tool", "tool_call_id": call_id, "name": "spawn_agent", "content": "subagent findings"},
+        ],
+    });
+    let (status3, raw3) = post_chat(&gw2, "suspended-restore-1", &turn3_body).await;
+    assert_eq!(status3, 200, "turn 3 (restored tool result) failed: {raw3}");
+    assert!(
+        raw3.contains("sid=acp-sess-1")
+            && raw3.contains("mode=resume")
+            && raw3.contains("cont=True")
+            && raw3.contains("res=True"),
+        "expected archived checkpoint restore with tool-result continuation, got: {raw3}"
+    );
+
+    gw2.sessions.shutdown_all().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archives_committed_checkpoint_on_mid_turn_client_disconnect() {
+    let root = std::env::temp_dir().join(format!(
+        "acpbox-e2e-disconnect-archive-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).expect("create home");
+
+    let gw = start_gateway(&home, false).await;
+    let turn1_body = json!({
+        "model": "mock-model",
+        "messages": [{"role": "user", "content": "Hello alpha"}],
+    });
+    let (status1, raw1) = post_chat(&gw, "disconnect-restore-1", &turn1_body).await;
+    assert_eq!(status1, 200, "turn 1 failed: {raw1}");
+    let parsed1: Value = serde_json::from_str(&raw1).expect("turn 1 json");
+    let turn1_reply = parsed1["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(turn1_reply.contains("sid=acp-sess-1 turn=1"));
+
+    // Turn 2: client disconnects mid-turn (simulating clicking Stop in Zed).
+    {
+        let payload = serde_json::to_string(&json!({
+            "model": "mock-model",
+            "messages": [
+                {"role": "user", "content": "Hello alpha"},
+                {"role": "assistant", "content": turn1_reply},
+                {"role": "user", "content": "SLOW_WAIT"},
+            ],
+        }))
+        .unwrap();
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nX-Session-Id: disconnect-restore-1\r\nContent-Length: {}\r\n\r\n{payload}",
+            gw.addr,
+            payload.len()
+        );
+        let mut stream = TcpStream::connect(gw.addr).await.expect("connect");
+        stream.write_all(req.as_bytes()).await.expect("write");
+        stream.flush().await.expect("flush");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    // Give ActiveStepGuard's async close+archive task time to finish.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Turn 3: user follows up on the same thread; must resume `acp-sess-1` from Turn 1 checkpoint!
+    let turn3_body = json!({
+        "model": "mock-model",
+        "messages": [
+            {"role": "user", "content": "Hello alpha"},
+            {"role": "assistant", "content": turn1_reply},
+            {"role": "user", "content": "Follow up after Stop"},
+        ],
+    });
+    let (status3, raw3) = post_chat(&gw, "disconnect-restore-1", &turn3_body).await;
+    assert_eq!(status3, 200, "turn 3 after disconnect failed: {raw3}");
+    assert!(
+        raw3.contains("sid=acp-sess-1 turn=2") && raw3.contains("mode=resume"),
+        "expected disconnect to preserve Turn 1 checkpoint for session/resume, got: {raw3}"
+    );
+
+    gw.sessions.shutdown_all().await;
+    std::fs::remove_dir_all(&root).ok();
 }
