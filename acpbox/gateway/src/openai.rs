@@ -193,10 +193,20 @@ impl ResponseRequest {
 // ---------- Responses ----------
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PromptTokensDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Usage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens_details: Option<PromptTokensDetails>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -204,16 +214,27 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// Returns true if any non-zero token count has been recorded for this step.
+    pub fn has_token_counts(&self) -> bool {
+        self.prompt_tokens > 0 || self.completion_tokens > 0 || self.total_tokens > 0
+    }
+
     pub fn merge(&mut self, other: Usage) {
-        if other.prompt_tokens > 0 {
+        let other_has_prompt = other.prompt_tokens > 0;
+        let other_has_completion = other.completion_tokens > 0;
+        if other_has_prompt {
             self.prompt_tokens = other.prompt_tokens;
-        }
-        if other.completion_tokens > 0 {
+            self.completion_tokens = other.completion_tokens;
+            self.prompt_tokens_details = other.prompt_tokens_details;
+        } else if other_has_completion {
             self.completion_tokens = other.completion_tokens;
         }
         if other.total_tokens > 0 {
             self.total_tokens = other.total_tokens;
-        } else if self.total_tokens == 0 && (self.prompt_tokens > 0 || self.completion_tokens > 0) {
+        } else if other_has_prompt
+            || other_has_completion
+            || (self.total_tokens == 0 && (self.prompt_tokens > 0 || self.completion_tokens > 0))
+        {
             self.total_tokens = self.prompt_tokens.saturating_add(self.completion_tokens);
         }
         if other.context_size.is_some() {
@@ -392,7 +413,8 @@ pub struct ResponseBody {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub chat_id: String,
     pub status: String,
-    pub usage: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp: Option<Value>,
 }
@@ -440,12 +462,24 @@ pub fn new_response_with_id(
         output_text: text.into(),
         chat_id: chat_id.into(),
         status: "completed".into(),
-        usage: {
+        usage: usage.has_token_counts().then(|| {
             let mut usage_obj = json!({
                 "input_tokens": usage.prompt_tokens,
                 "output_tokens": usage.completion_tokens,
                 "total_tokens": usage.total_tokens,
             });
+            if let Some(details) = usage.prompt_tokens_details {
+                let mut details_obj = serde_json::Map::new();
+                if let Some(cached) = details.cached_tokens {
+                    details_obj.insert("cached_tokens".into(), json!(cached));
+                }
+                if let Some(write) = details.cache_write_tokens {
+                    details_obj.insert("cache_write_tokens".into(), json!(write));
+                }
+                if !details_obj.is_empty() {
+                    usage_obj["input_tokens_details"] = Value::Object(details_obj);
+                }
+            }
             if let Some(context_size) = usage.context_size {
                 usage_obj["context_size"] = json!(context_size);
             }
@@ -453,7 +487,7 @@ pub fn new_response_with_id(
                 usage_obj["context_used"] = json!(context_used);
             }
             usage_obj
-        },
+        }),
         acp,
     }
 }
@@ -514,6 +548,10 @@ mod tests {
                 prompt_tokens: 10,
                 completion_tokens: 20,
                 total_tokens: 30,
+                prompt_tokens_details: Some(PromptTokensDetails {
+                    cached_tokens: Some(4),
+                    cache_write_tokens: None,
+                }),
                 context_size: Some(128_000),
                 context_used: Some(42),
             },
@@ -523,8 +561,30 @@ mod tests {
         assert_eq!(v["usage"]["input_tokens"], json!(10));
         assert_eq!(v["usage"]["output_tokens"], json!(20));
         assert_eq!(v["usage"]["total_tokens"], json!(30));
+        assert_eq!(
+            v["usage"]["input_tokens_details"]["cached_tokens"],
+            json!(4)
+        );
         assert_eq!(v["usage"]["context_size"], json!(128_000));
         assert_eq!(v["usage"]["context_used"], json!(42));
+    }
+
+    #[test]
+    fn response_body_omits_usage_when_token_counts_are_all_zero() {
+        let body = new_response_with_id(
+            "resp_zero".into(),
+            "m",
+            "hi",
+            &[],
+            "chatcmpl-1",
+            Usage {
+                context_size: Some(1_048_576),
+                ..Default::default()
+            },
+            None,
+        );
+        let v = serde_json::to_value(&body).unwrap();
+        assert!(v.get("usage").is_none());
     }
 
     #[test]
@@ -718,6 +778,10 @@ mod tests {
                 prompt_tokens: 10,
                 completion_tokens: 20,
                 total_tokens: 30,
+                prompt_tokens_details: Some(PromptTokensDetails {
+                    cached_tokens: Some(6),
+                    cache_write_tokens: None,
+                }),
                 context_size: Some(128_000),
                 context_used: Some(42),
             },
@@ -727,6 +791,10 @@ mod tests {
         assert_eq!(v["usage"]["prompt_tokens"], json!(10));
         assert_eq!(v["usage"]["completion_tokens"], json!(20));
         assert_eq!(v["usage"]["total_tokens"], json!(30));
+        assert_eq!(
+            v["usage"]["prompt_tokens_details"]["cached_tokens"],
+            json!(6)
+        );
         assert_eq!(v["usage"]["context_size"], json!(128_000));
         assert_eq!(v["usage"]["context_used"], json!(42));
     }

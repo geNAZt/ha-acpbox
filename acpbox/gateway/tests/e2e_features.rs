@@ -1411,7 +1411,9 @@ async fn test_nested_meta_system_prompt_reasoning_session_reuse_and_oversized_40
         }
     }
     assert!(
-        content1.contains("sid=nested-sess-1 turn=1 sys_append=You are a helpful assistant. has_sys_tag=false"),
+        content1.contains(
+            "sid=nested-sess-1 turn=1 sys_append=You are a helpful assistant. has_sys_tag=false"
+        ),
         "expected native systemPrompt.append from nested agentCapabilities._meta, got: {content1}"
     );
     assert!(
@@ -1471,7 +1473,10 @@ async fn test_nested_meta_system_prompt_reasoning_session_reuse_and_oversized_40
         ],
     });
     let (status_big, raw_big) = post_chat(&gw, "", &oversized_delta_body).await;
-    assert_eq!(status_big, 400, "expected 400 for oversized delta prompt: {raw_big}");
+    assert_eq!(
+        status_big, 400,
+        "expected 400 for oversized delta prompt: {raw_big}"
+    );
     let err_big: Value = serde_json::from_str(&raw_big).expect("error json");
     assert_eq!(err_big["error"]["code"], json!("context_length_exceeded"));
     assert_eq!(err_big["error"]["type"], json!("invalid_request_error"));
@@ -1533,7 +1538,10 @@ async fn test_nested_meta_system_prompt_reasoning_session_reuse_and_oversized_40
         ],
     });
     let (status4, raw4) = post_chat(&gw, "", &turn4_body).await;
-    assert_eq!(status4, 200, "turn 4 (tools enabled + sys changed) failed: {raw4}");
+    assert_eq!(
+        status4, 200,
+        "turn 4 (tools enabled + sys changed) failed: {raw4}"
+    );
     let parsed4: Value = serde_json::from_str(&raw4).expect("turn 4 json");
     let content4 = parsed4["choices"][0]["message"]["content"]
         .as_str()
@@ -1564,7 +1572,10 @@ async fn test_nested_meta_system_prompt_reasoning_session_reuse_and_oversized_40
         ],
     });
     let (status5, raw5) = post_chat(&gw, "", &turn5_body).await;
-    assert_eq!(status5, 200, "turn 5 (tools disabled + sys changed) failed: {raw5}");
+    assert_eq!(
+        status5, 200,
+        "turn 5 (tools disabled + sys changed) failed: {raw5}"
+    );
     let parsed5: Value = serde_json::from_str(&raw5).expect("turn 5 json");
     let content5 = parsed5["choices"][0]["message"]["content"]
         .as_str()
@@ -1591,12 +1602,445 @@ async fn test_nested_meta_system_prompt_reasoning_session_reuse_and_oversized_40
         "expected 400 for oversized fresh replay: {raw_replay}"
     );
     let err_replay: Value = serde_json::from_str(&raw_replay).expect("replay error json");
-    assert_eq!(err_replay["error"]["code"], json!("context_length_exceeded"));
+    assert_eq!(
+        err_replay["error"]["code"],
+        json!("context_length_exceeded")
+    );
     assert!(
         err_replay["error"]["message"]
             .as_str()
             .is_some_and(|m| m.contains("replayed into a fresh session")),
         "expected replay explanation in error message: {raw_replay}"
+    );
+
+    gw.sessions.shutdown_all().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+const MOCK_TOOL_TURN_USAGE_AGENT_PY: &str = r#"
+import json
+import os
+import sys
+import threading
+import urllib.request
+
+send_lock = threading.Lock()
+sessions = {}
+session_counter = 0
+mcp_url = os.environ.get("ACPBOX_MCP_URL", "")
+mcp_session_id = None
+
+def send(obj):
+    with send_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def mcp_post(payload):
+    global mcp_session_id
+    headers = {"Content-Type": "application/json"}
+    if mcp_session_id:
+        headers["mcp-session-id"] = mcp_session_id
+    req = urllib.request.Request(
+        mcp_url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        sid_hdr = resp.headers.get("mcp-session-id")
+        if sid_hdr:
+            mcp_session_id = sid_hdr
+        raw = resp.read().decode("utf-8")
+        return json.loads(raw) if raw.strip() else {}
+
+def handle_prompt(rid, sid, text):
+    # Initial zero usage_update emitted at prompt start (matches real agy acp)
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "usage_update", "used": 0, "size": 1048576},
+        },
+    })
+
+    if "NO_USAGE_TOOL" in text:
+        # Tool call with no non-zero usage emitted yet: gateway must not send a 0-token usage chunk.
+        mcp_post({
+            "jsonrpc": "2.0",
+            "id": 901,
+            "method": "tools/call",
+            "params": {"name": "get_magic", "arguments": {}},
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "done"},
+                },
+            },
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        return
+
+    # Step 1 (internal step) + Step 2 (MCP tool call) with cumulative _meta.antigravity.turnUsage
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": sid,
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 12564,
+                "size": 1048576,
+                "_meta": {
+                    "antigravity": {
+                        "turnUsage": {
+                            "inputTokens": 12313,
+                            "outputTokens": 251,
+                            "cachedReadTokens": 0,
+                            "cachedWriteTokens": 0,
+                            "totalTokens": 12564,
+                        }
+                    }
+                },
+            },
+        },
+    })
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": sid,
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 12700,
+                "size": 1048576,
+                "_meta": {
+                    "antigravity": {
+                        "turnUsage": {
+                            "inputTokens": 14833,
+                            "outputTokens": 321,
+                            "cachedReadTokens": 10110,
+                            "cachedWriteTokens": 0,
+                            "totalTokens": 25264,
+                        }
+                    }
+                },
+            },
+        },
+    })
+    res = mcp_post({
+        "jsonrpc": "2.0",
+        "id": 902,
+        "method": "tools/call",
+        "params": {"name": "get_magic", "arguments": {}},
+    })
+    val = res.get("result", {}).get("content", [{}])[0].get("text", "")
+
+    # Step 3 (final answer) with cumulative turnUsage + matching prompt result usage
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": sid,
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": f"magic={val}"},
+            },
+        },
+    })
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": sid,
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 12755,
+                "size": 1048576,
+                "_meta": {
+                    "antigravity": {
+                        "turnUsage": {
+                            "inputTokens": 16976,
+                            "outputTokens": 352,
+                            "cachedReadTokens": 20691,
+                            "cachedWriteTokens": 0,
+                            "totalTokens": 38019,
+                        }
+                    }
+                },
+            },
+        },
+    })
+    send({
+        "jsonrpc": "2.0",
+        "id": rid,
+        "result": {
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 16976,
+                "outputTokens": 352,
+                "cachedReadTokens": 20691,
+                "cachedWriteTokens": 0,
+                "totalTokens": 38019,
+            },
+        },
+    })
+
+def handle(msg):
+    global session_counter
+    method = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        if mcp_url:
+            mcp_post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "mcpCapabilities": {"http": True},
+                    "sessionCapabilities": {"close": {}},
+                },
+            },
+        })
+        return
+
+    if method == "session/new":
+        session_counter += 1
+        sid = f"tool-usage-sess-{session_counter}"
+        sessions[sid] = True
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "sessionId": sid,
+                "models": {"availableModels": [{"modelId": "mock-model"}]},
+            },
+        })
+        return
+
+    if method == "session/prompt":
+        sid = params.get("sessionId")
+        blocks = params.get("prompt") or []
+        text = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        threading.Thread(target=handle_prompt, args=(rid, sid, text), daemon=True).start()
+        return
+
+    if method == "session/close":
+        sessions.pop(params.get("sessionId"), None)
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+        return
+
+    send({"jsonrpc": "2.0", "id": rid, "result": {}})
+
+for raw_line in sys.stdin:
+    raw_line = raw_line.strip()
+    if not raw_line:
+        continue
+    try:
+        msg = json.loads(raw_line)
+    except Exception:
+        continue
+    handle(msg)
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_tool_turn_usage_and_cache_tokens_never_zero_out_context_window() {
+    let root = std::env::temp_dir().join(format!(
+        "acpbox-e2e-tool-usage-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).expect("create shared home dir");
+
+    let gw = start_gateway(&home, MOCK_TOOL_TURN_USAGE_AGENT_PY, |_| {}).await;
+    let tools = json!([{
+        "type": "function",
+        "function": {
+            "name": "get_magic",
+            "description": "Return a magic number",
+            "parameters": {"type": "object", "properties": {}}
+        }
+    }]);
+
+    // 1. Streaming /v1/chat/completions tool-call step must carry non-zero per-step prompt_tokens
+    //    and cached_tokens from _meta.antigravity.turnUsage (not 0 and not cumulative 25264).
+    let req1 = json!({
+        "model": "mock-model",
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "messages": [{"role": "user", "content": "call get_magic"}],
+        "tools": tools,
+    });
+    let (status1, raw1) = post_chat(&gw, "tool-usage-chat", &req1).await;
+    assert_eq!(status1, 200, "chat step 1 failed: {raw1}");
+    let usage1 = extract_usage_chat(&raw1)
+        .unwrap_or_else(|| panic!("missing usage chunk on tool-call step: {raw1}"));
+    assert_eq!(
+        usage1["prompt_tokens"],
+        json!(12_630),
+        "step 1 usage: {raw1}"
+    );
+    assert_eq!(
+        usage1["completion_tokens"],
+        json!(70),
+        "step 1 usage: {raw1}"
+    );
+    assert_eq!(
+        usage1["total_tokens"],
+        json!(12_700),
+        "step 1 usage: {raw1}"
+    );
+    assert_eq!(
+        usage1["prompt_tokens_details"]["cached_tokens"],
+        json!(10_110),
+        "step 1 cached_tokens: {raw1}"
+    );
+
+    // Extract tool_call_id from SSE stream and send the tool result.
+    let call_id = raw1
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("data:"))
+        .filter_map(|p| serde_json::from_str::<Value>(p.trim()).ok())
+        .find_map(|v| {
+            v["choices"][0]["delta"]["tool_calls"][0]["id"]
+                .as_str()
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| panic!("missing tool_call id in SSE: {raw1}"));
+
+    let req2 = json!({
+        "model": "mock-model",
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "messages": [
+            {"role": "user", "content": "call get_magic"},
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": "get_magic", "arguments": "{}"}
+                }]
+            },
+            {"role": "tool", "tool_call_id": call_id, "content": "42"}
+        ],
+        "tools": tools,
+    });
+    let (status2, raw2) = post_chat(&gw, "tool-usage-chat", &req2).await;
+    assert_eq!(status2, 200, "chat step 2 failed: {raw2}");
+    let usage2 = extract_usage_chat(&raw2)
+        .unwrap_or_else(|| panic!("missing usage chunk on final step: {raw2}"));
+    assert_eq!(
+        usage2["prompt_tokens"],
+        json!(12_724),
+        "step 2 usage: {raw2}"
+    );
+    assert_eq!(
+        usage2["completion_tokens"],
+        json!(31),
+        "step 2 usage: {raw2}"
+    );
+    assert_eq!(
+        usage2["total_tokens"],
+        json!(12_755),
+        "step 2 usage: {raw2}"
+    );
+    assert_eq!(
+        usage2["prompt_tokens_details"]["cached_tokens"],
+        json!(10_581),
+        "step 2 cached_tokens: {raw2}"
+    );
+
+    // 2. Streaming /v1/responses pre-flight tool-call step (no text before tool call) completes
+    //    immediately with response.tool_call + response.completed carrying per-step input_tokens
+    //    and input_tokens_details.cached_tokens.
+    let resp_tools = json!([{
+        "type": "function",
+        "name": "get_magic",
+        "description": "Return a magic number",
+        "parameters": {"type": "object", "properties": {}}
+    }]);
+    let resp_req1 = json!({
+        "model": "mock-model",
+        "stream": true,
+        "input": "call get_magic via responses",
+        "tools": resp_tools,
+    });
+    let (rstatus1, rraw1) = post_responses(&gw, "tool-usage-resp", &resp_req1).await;
+    assert_eq!(rstatus1, 200, "responses step 1 failed: {rraw1}");
+    let rusage1 = extract_usage_responses(&rraw1)
+        .unwrap_or_else(|| panic!("missing usage in streaming responses tool step: {rraw1}"));
+    assert_eq!(
+        rusage1["input_tokens"],
+        json!(12_630),
+        "resp step 1: {rraw1}"
+    );
+    assert_eq!(rusage1["output_tokens"], json!(70), "resp step 1: {rraw1}");
+    assert_eq!(
+        rusage1["input_tokens_details"]["cached_tokens"],
+        json!(10_110),
+        "resp step 1 cached_tokens: {rraw1}"
+    );
+
+    // Complete the suspended /v1/responses tool call so the worker slot is released cleanly.
+    let resp_call_id = rraw1
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("data:"))
+        .filter_map(|p| serde_json::from_str::<Value>(p.trim()).ok())
+        .find_map(|v| {
+            (v.get("type").and_then(Value::as_str) == Some("response.tool_call"))
+                .then(|| v.get("call_id").and_then(Value::as_str).map(str::to_string))
+                .flatten()
+        })
+        .unwrap_or_else(|| panic!("missing response.tool_call call_id: {rraw1}"));
+    let resp_req2 = json!({
+        "model": "mock-model",
+        "stream": true,
+        "input": [
+            {"type": "function_call_output", "call_id": resp_call_id, "output": "42"}
+        ],
+        "tools": resp_tools,
+    });
+    let (rstatus2, rraw2) = post_responses(&gw, "tool-usage-resp", &resp_req2).await;
+    assert_eq!(rstatus2, 200, "responses step 2 failed: {rraw2}");
+    let rusage2 = extract_usage_responses(&rraw2)
+        .unwrap_or_else(|| panic!("missing usage in streaming responses final step: {rraw2}"));
+    assert_eq!(
+        rusage2["input_tokens"],
+        json!(12_724),
+        "resp step 2: {rraw2}"
+    );
+    assert_eq!(rusage2["output_tokens"], json!(31), "resp step 2: {rraw2}");
+    assert_eq!(
+        rusage2["input_tokens_details"]["cached_tokens"],
+        json!(10_581),
+        "resp step 2 cached_tokens: {rraw2}"
+    );
+
+    // 3. When no non-zero usage has been reported yet (only {used: 0, size: 1048576}), streaming
+    //    SSE omits the usage chunk instead of sending prompt_tokens: 0 (which would reset Zed's meter).
+    let no_usage_req = json!({
+        "model": "mock-model",
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "messages": [{"role": "user", "content": "NO_USAGE_TOOL"}],
+        "tools": tools,
+    });
+    let (status_zero, raw_zero) = post_chat(&gw, "tool-usage-zero", &no_usage_req).await;
+    assert_eq!(status_zero, 200, "zero-usage step failed: {raw_zero}");
+    assert!(
+        extract_usage_chat(&raw_zero).is_none(),
+        "expected no all-zero usage chunk in SSE stream: {raw_zero}"
     );
 
     gw.sessions.shutdown_all().await;

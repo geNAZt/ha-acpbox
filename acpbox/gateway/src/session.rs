@@ -19,7 +19,7 @@ use crate::acp::{AcpAgent, AcpSessionUpdate, AgentCapabilities, SessionMeta};
 use crate::config::AcpConfig;
 use crate::error::{quota_error_for_text, ApiError};
 use crate::mcp::{McpToolDef, McpToolResult, PendingToolCall, MCP_SERVER_NAME};
-use crate::openai::{ToolCallFunction, ToolCallItem, Usage};
+use crate::openai::{PromptTokensDetails, ToolCallFunction, ToolCallItem, Usage};
 use crate::prompt::{
     acp_prompt_text_bytes, build_delta_acp_blocks_with_options,
     build_delta_acp_blocks_with_tool_transition, build_initial_acp_blocks_with_options,
@@ -1015,11 +1015,7 @@ impl SessionManager {
         self.start_fresh_session(input, incoming_fingerprints).await
     }
 
-    fn log_multi_turn_session_miss(
-        &self,
-        input: &TurnInput<'_>,
-        incoming_fingerprints: &[String],
-    ) {
+    fn log_multi_turn_session_miss(&self, input: &TurnInput<'_>, incoming_fingerprints: &[String]) {
         let Some(inc_start) = incoming_fingerprints
             .iter()
             .position(|fp| !fp.starts_with("sys:"))
@@ -2329,38 +2325,205 @@ impl SessionManager {
     }
 }
 
-fn usage_from_update(
-    used: u64,
-    size: u64,
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
-    total_tokens: Option<u64>,
-) -> Usage {
-    let prompt_tokens = input_tokens.unwrap_or(0);
-    let completion_tokens = output_tokens.unwrap_or(0);
-    let total_tokens = total_tokens.filter(|&v| v > 0).unwrap_or_else(|| {
-        if used > 0 {
-            used
-        } else {
-            prompt_tokens.saturating_add(completion_tokens)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RawTokenSnapshot {
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_read_tokens: u64,
+    cached_write_tokens: u64,
+    total_tokens: u64,
+}
+
+impl RawTokenSnapshot {
+    fn is_monotonic_from(self, prev: Self) -> bool {
+        self.input_tokens >= prev.input_tokens
+            && self.output_tokens >= prev.output_tokens
+            && self.cached_read_tokens >= prev.cached_read_tokens
+            && self.cached_write_tokens >= prev.cached_write_tokens
+            && self.total_tokens >= prev.total_tokens
+    }
+
+    fn checked_delta_from(self, prev: Self) -> Option<Self> {
+        if !self.is_monotonic_from(prev) {
+            return None;
         }
-    });
+        Some(Self {
+            input_tokens: self.input_tokens - prev.input_tokens,
+            output_tokens: self.output_tokens - prev.output_tokens,
+            cached_read_tokens: self.cached_read_tokens - prev.cached_read_tokens,
+            cached_write_tokens: self.cached_write_tokens - prev.cached_write_tokens,
+            total_tokens: self.total_tokens.saturating_sub(prev.total_tokens),
+        })
+    }
+
+    fn effective_total(self) -> u64 {
+        if self.total_tokens > 0 {
+            self.total_tokens
+        } else {
+            self.input_tokens
+                .saturating_add(self.cached_read_tokens)
+                .saturating_add(self.cached_write_tokens)
+                .saturating_add(self.output_tokens)
+        }
+    }
+
+    fn total_input_component(self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.cached_read_tokens)
+            .saturating_add(self.cached_write_tokens)
+    }
+}
+
+/// Converts a single-step raw ACP token snapshot into OpenAI-compatible [`Usage`].
+///
+/// OpenAI clients (such as Zed) compute context window occupancy from `prompt_tokens +
+/// completion_tokens` (Chat Completions) or `input_tokens + output_tokens` (Responses),
+/// with cached tokens included inside `prompt_tokens`/`input_tokens` and broken out via
+/// `prompt_tokens_details`/`input_tokens_details`.
+fn normalize_step_usage(
+    raw: RawTokenSnapshot,
+    context_used: Option<u64>,
+    context_size: Option<u64>,
+) -> Usage {
+    let cached_total = raw
+        .cached_read_tokens
+        .saturating_add(raw.cached_write_tokens);
+    let mut prompt_tokens = if cached_total == 0 {
+        raw.input_tokens
+    } else if raw.total_tokens > 0
+        && raw.input_tokens.saturating_add(raw.output_tokens) == raw.total_tokens
+    {
+        // OpenAI-style source where `input_tokens` already includes cached tokens.
+        raw.input_tokens
+    } else {
+        // Antigravity/Anthropic-style source where `input_tokens` excludes cached tokens.
+        raw.input_tokens.saturating_add(cached_total)
+    };
+    let completion_tokens = raw.output_tokens;
+    let total_tokens = if raw.total_tokens > 0 {
+        raw.total_tokens
+    } else if prompt_tokens > 0 || completion_tokens > 0 {
+        prompt_tokens.saturating_add(completion_tokens)
+    } else {
+        context_used.unwrap_or(0)
+    };
+
+    // If the ACP notification reported `used` (or `total_tokens`) without an input/output
+    // breakdown, expose it in `prompt_tokens` so OpenAI clients that sum
+    // `prompt_tokens + completion_tokens` do not display a 0-token context window.
+    if prompt_tokens == 0 && completion_tokens == 0 {
+        if let Some(used) = context_used.filter(|&v| v > 0) {
+            prompt_tokens = used;
+        } else if total_tokens > 0 {
+            prompt_tokens = total_tokens;
+        }
+    }
+
+    let prompt_tokens_details = if raw.cached_read_tokens > 0 || raw.cached_write_tokens > 0 {
+        Some(PromptTokensDetails {
+            cached_tokens: (raw.cached_read_tokens > 0).then_some(raw.cached_read_tokens),
+            cache_write_tokens: (raw.cached_write_tokens > 0).then_some(raw.cached_write_tokens),
+        })
+    } else {
+        None
+    };
+
     Usage {
         prompt_tokens,
         completion_tokens,
         total_tokens,
-        context_size: (size > 0).then_some(size),
-        context_used: (used > 0).then_some(used),
+        prompt_tokens_details,
+        context_size,
+        context_used,
     }
 }
 
-fn usage_from_acp(u: crate::acp::AcpUsage) -> Usage {
-    Usage {
-        prompt_tokens: u.input_tokens,
-        completion_tokens: u.output_tokens,
-        total_tokens: u.total_tokens,
-        context_size: u.context_size,
-        context_used: u.context_used,
+/// Tracks cumulative turn-level token counters within a single ACP `session/prompt` RPC so
+/// multi-step tool turns report accurate per-step OpenAI [`Usage`] snapshots instead of
+/// summing across prior tool steps or clobbering per-step metrics at turn completion.
+#[derive(Debug, Default)]
+struct PromptUsageTracker {
+    prev_cumulative: Option<RawTokenSnapshot>,
+}
+
+impl PromptUsageTracker {
+    #[allow(clippy::too_many_arguments)]
+    fn on_usage_update(
+        &mut self,
+        used: u64,
+        size: u64,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        total_tokens: Option<u64>,
+        cached_read_tokens: Option<u64>,
+        cached_write_tokens: Option<u64>,
+    ) -> Usage {
+        let context_size = (size > 0).then_some(size);
+        let context_used = (used > 0).then_some(used);
+        let has_breakdown = input_tokens.is_some()
+            || output_tokens.is_some()
+            || total_tokens.is_some()
+            || cached_read_tokens.is_some()
+            || cached_write_tokens.is_some();
+
+        if !has_breakdown {
+            return normalize_step_usage(RawTokenSnapshot::default(), context_used, context_size);
+        }
+
+        let cur = RawTokenSnapshot {
+            input_tokens: input_tokens.unwrap_or(0),
+            output_tokens: output_tokens.unwrap_or(0),
+            cached_read_tokens: cached_read_tokens.unwrap_or(0),
+            cached_write_tokens: cached_write_tokens.unwrap_or(0),
+            total_tokens: total_tokens.unwrap_or(0),
+        };
+
+        if self.prev_cumulative == Some(cur) {
+            return Usage {
+                context_size,
+                context_used,
+                ..Default::default()
+            };
+        }
+
+        let step_raw = match self.prev_cumulative {
+            Some(prev) if used > 0 && cur.effective_total() > used => cur
+                .checked_delta_from(prev)
+                .filter(|delta| delta.total_input_component() > 0)
+                .unwrap_or(cur),
+            _ => cur,
+        };
+        self.prev_cumulative = Some(cur);
+        normalize_step_usage(step_raw, context_used, context_size)
+    }
+
+    fn on_prompt_result(&mut self, u: crate::acp::AcpUsage) -> Option<Usage> {
+        let cur = RawTokenSnapshot {
+            input_tokens: u.input_tokens,
+            output_tokens: u.output_tokens,
+            cached_read_tokens: u.cached_read_tokens,
+            cached_write_tokens: u.cached_write_tokens,
+            total_tokens: u.total_tokens,
+        };
+
+        if let Some(prev) = self.prev_cumulative {
+            if cur == prev {
+                return (u.context_size.is_some() || u.context_used.is_some()).then_some(Usage {
+                    context_size: u.context_size,
+                    context_used: u.context_used,
+                    ..Default::default()
+                });
+            }
+            if let Some(delta) = cur.checked_delta_from(prev) {
+                if delta.total_input_component() > 0 {
+                    self.prev_cumulative = Some(cur);
+                    return Some(normalize_step_usage(delta, u.context_used, u.context_size));
+                }
+            }
+        }
+
+        self.prev_cumulative = Some(cur);
+        Some(normalize_step_usage(cur, u.context_used, u.context_size))
     }
 }
 
@@ -2386,6 +2549,7 @@ fn spawn_prompt_on_session(
     let handle = tokio::spawn(async move {
         let prompt_fut = agent.prompt_unbounded(&acp_sid, prompt_blocks);
         tokio::pin!(prompt_fut);
+        let mut usage_tracker = PromptUsageTracker::default();
 
         loop {
             tokio::select! {
@@ -2398,8 +2562,25 @@ fn spawn_prompt_on_session(
                                 let _ = event_tx.send(PromptEvent::TextDelta(chunk));
                             }
                         }
-                        Some(AcpSessionUpdate::UsageUpdate { used, size, input_tokens, output_tokens, total_tokens }) => {
-                            let _ = event_tx.send(PromptEvent::Usage(usage_from_update(used, size, input_tokens, output_tokens, total_tokens)));
+                        Some(AcpSessionUpdate::UsageUpdate {
+                            used,
+                            size,
+                            input_tokens,
+                            output_tokens,
+                            total_tokens,
+                            cached_read_tokens,
+                            cached_write_tokens,
+                        }) => {
+                            let usage = usage_tracker.on_usage_update(
+                                used,
+                                size,
+                                input_tokens,
+                                output_tokens,
+                                total_tokens,
+                                cached_read_tokens,
+                                cached_write_tokens,
+                            );
+                            let _ = event_tx.send(PromptEvent::Usage(usage));
                         }
                         Some(AcpSessionUpdate::AgentThoughtChunk(text)) => {
                             if !text.is_empty() {
@@ -2409,7 +2590,7 @@ fn spawn_prompt_on_session(
                         Some(AcpSessionUpdate::Other(_)) => {}
                         None => {
                             let res = (&mut prompt_fut).await;
-                            emit_prompt_finished(&agent, &acp_sid, &event_tx, res);
+                            emit_prompt_finished(&agent, &acp_sid, &event_tx, &mut usage_tracker, res);
                             break;
                         }
                     }
@@ -2422,13 +2603,33 @@ fn spawn_prompt_on_session(
                             AcpSessionUpdate::AgentMessageChunk(chunk) if !chunk.is_empty() => {
                                 let _ = event_tx.send(PromptEvent::TextDelta(chunk));
                             }
-                            AcpSessionUpdate::UsageUpdate { used, size, input_tokens, output_tokens, total_tokens } => {
-                                let _ = event_tx.send(PromptEvent::Usage(usage_from_update(used, size, input_tokens, output_tokens, total_tokens)));
+                            AcpSessionUpdate::AgentThoughtChunk(text) if !text.is_empty() => {
+                                let _ = event_tx.send(PromptEvent::ReasoningDelta(text));
+                            }
+                            AcpSessionUpdate::UsageUpdate {
+                                used,
+                                size,
+                                input_tokens,
+                                output_tokens,
+                                total_tokens,
+                                cached_read_tokens,
+                                cached_write_tokens,
+                            } => {
+                                let usage = usage_tracker.on_usage_update(
+                                    used,
+                                    size,
+                                    input_tokens,
+                                    output_tokens,
+                                    total_tokens,
+                                    cached_read_tokens,
+                                    cached_write_tokens,
+                                );
+                                let _ = event_tx.send(PromptEvent::Usage(usage));
                             }
                             _ => {}
                         }
                     }
-                    emit_prompt_finished(&agent, &acp_sid, &event_tx, res);
+                    emit_prompt_finished(&agent, &acp_sid, &event_tx, &mut usage_tracker, res);
                     break;
                 }
             }
@@ -2442,13 +2643,16 @@ fn emit_prompt_finished(
     agent: &AcpAgent,
     acp_sid: &str,
     event_tx: &mpsc::UnboundedSender<PromptEvent>,
+    usage_tracker: &mut PromptUsageTracker,
     res: Result<Value>,
 ) {
     agent.unsubscribe_session(acp_sid);
     match res {
         Ok(val) => {
             if let Some(acp_usage) = crate::acp::parse_prompt_usage(&val) {
-                let _ = event_tx.send(PromptEvent::Usage(usage_from_acp(acp_usage)));
+                if let Some(usage) = usage_tracker.on_prompt_result(acp_usage) {
+                    let _ = event_tx.send(PromptEvent::Usage(usage));
+                }
             }
             let stop_reason = val
                 .get("stopReason")
@@ -2739,5 +2943,192 @@ impl From<anyhow::Error> for ApiError {
     fn from(err: anyhow::Error) -> Self {
         let _ = anyhow!("converted error");
         classify_agent_error(&err.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acp::AcpUsage;
+
+    #[test]
+    fn prompt_usage_tracker_tracks_cumulative_antigravity_tool_turn_per_step() {
+        let mut tracker = PromptUsageTracker::default();
+        let mut last = Usage::default();
+
+        // Initial session usage_update with used=0, size=1048576: sets context_size only.
+        last.merge(tracker.on_usage_update(0, 1_048_576, None, None, None, None, None));
+        assert!(!last.has_token_counts());
+        assert_eq!(last.context_size, Some(1_048_576));
+
+        // Step 1 (internal tool call): used=12564, uncached input=12313, output=251.
+        last.merge(tracker.on_usage_update(
+            12_564,
+            1_048_576,
+            Some(12_313),
+            Some(251),
+            Some(12_564),
+            Some(0),
+            Some(0),
+        ));
+        assert_eq!(last.prompt_tokens, 12_313);
+        assert_eq!(last.completion_tokens, 251);
+        assert_eq!(last.total_tokens, 12_564);
+        assert_eq!(last.prompt_tokens_details, None);
+        assert_eq!(last.context_used, Some(12_564));
+
+        // Step 2 (MCP tool call): cumulative turnUsage across steps 1+2; per-step delta equals used=12700.
+        last.merge(tracker.on_usage_update(
+            12_700,
+            1_048_576,
+            Some(14_833),
+            Some(321),
+            Some(25_264),
+            Some(10_110),
+            Some(0),
+        ));
+        assert_eq!(last.prompt_tokens, 12_630); // (14833-12313) + 10110
+        assert_eq!(last.completion_tokens, 70); // 321 - 251
+        assert_eq!(last.total_tokens, 12_700);
+        assert_eq!(
+            last.prompt_tokens_details,
+            Some(PromptTokensDetails {
+                cached_tokens: Some(10_110),
+                cache_write_tokens: None,
+            })
+        );
+        assert_eq!(last.context_used, Some(12_700));
+
+        // Step 3 (final answer): cumulative turnUsage across steps 1+2+3; per-step delta equals used=12755.
+        last.merge(tracker.on_usage_update(
+            12_755,
+            1_048_576,
+            Some(16_976),
+            Some(352),
+            Some(38_019),
+            Some(20_691),
+            Some(0),
+        ));
+        assert_eq!(last.prompt_tokens, 12_724); // (16976-14833) + (20691-10110)
+        assert_eq!(last.completion_tokens, 31); // 352 - 321
+        assert_eq!(last.total_tokens, 12_755);
+        assert_eq!(
+            last.prompt_tokens_details,
+            Some(PromptTokensDetails {
+                cached_tokens: Some(10_581),
+                cache_write_tokens: None,
+            })
+        );
+
+        // Trailing session/prompt result carries the same cumulative totals: must not clobber Step 3.
+        assert_eq!(
+            tracker.on_prompt_result(AcpUsage {
+                input_tokens: 16_976,
+                output_tokens: 352,
+                total_tokens: 38_019,
+                cached_read_tokens: 20_691,
+                cached_write_tokens: 0,
+                context_used: None,
+                context_size: None,
+            }),
+            None
+        );
+        assert_eq!(last.prompt_tokens, 12_724);
+        assert_eq!(last.completion_tokens, 31);
+        assert_eq!(last.total_tokens, 12_755);
+    }
+
+    #[test]
+    fn prompt_usage_tracker_includes_cached_read_tokens_in_prompt_tokens_without_double_counting() {
+        // Antigravity-style Turn 2: inputTokens excludes cachedReadTokens.
+        let mut tracker = PromptUsageTracker::default();
+        let u = tracker.on_usage_update(
+            12_047,
+            1_048_576,
+            Some(2_294),
+            Some(20),
+            Some(12_047),
+            Some(9_733),
+            Some(0),
+        );
+        assert_eq!(u.prompt_tokens, 12_027);
+        assert_eq!(u.completion_tokens, 20);
+        assert_eq!(u.total_tokens, 12_047);
+        assert_eq!(
+            u.prompt_tokens_details,
+            Some(PromptTokensDetails {
+                cached_tokens: Some(9_733),
+                cache_write_tokens: None,
+            })
+        );
+
+        // OpenAI-style source where input_tokens already includes cached_read_tokens.
+        let mut tracker2 = PromptUsageTracker::default();
+        let u2 = tracker2.on_usage_update(
+            12_047,
+            1_048_576,
+            Some(12_027),
+            Some(20),
+            Some(12_047),
+            Some(9_733),
+            Some(0),
+        );
+        assert_eq!(u2.prompt_tokens, 12_027);
+        assert_eq!(u2.completion_tokens, 20);
+        assert_eq!(u2.total_tokens, 12_047);
+    }
+
+    #[test]
+    fn prompt_usage_tracker_populates_prompt_tokens_from_used_and_preserves_non_cumulative_steps() {
+        // Bare usage_update with used/size only populates prompt_tokens so OpenAI clients
+        // summing prompt_tokens + completion_tokens do not see 0.
+        let mut tracker = PromptUsageTracker::default();
+        let mut last = Usage::default();
+        last.merge(tracker.on_usage_update(155, 1_000_000, None, None, None, None, None));
+        assert_eq!(last.prompt_tokens, 155);
+        assert_eq!(last.completion_tokens, 0);
+        assert_eq!(last.total_tokens, 155);
+        assert_eq!(last.context_size, Some(1_000_000));
+        assert_eq!(last.context_used, Some(155));
+
+        // Subsequent prompt result with exact split replaces the fallback cleanly.
+        if let Some(u) = tracker.on_prompt_result(AcpUsage {
+            input_tokens: 120,
+            output_tokens: 35,
+            total_tokens: 155,
+            ..Default::default()
+        }) {
+            last.merge(u);
+        }
+        assert_eq!(last.prompt_tokens, 120);
+        assert_eq!(last.completion_tokens, 35);
+        assert_eq!(last.total_tokens, 155);
+        assert_eq!(last.context_size, Some(1_000_000));
+        assert_eq!(last.context_used, Some(155));
+
+        // Non-cumulative per-step agent: step 2 total == used, so step 1 is not subtracted.
+        let mut nc = PromptUsageTracker::default();
+        let s1 = nc.on_usage_update(
+            1_000,
+            128_000,
+            Some(900),
+            Some(100),
+            Some(1_000),
+            None,
+            None,
+        );
+        assert_eq!(s1.prompt_tokens, 900);
+        let s2 = nc.on_usage_update(
+            1_500,
+            128_000,
+            Some(1_400),
+            Some(100),
+            Some(1_500),
+            None,
+            None,
+        );
+        assert_eq!(s2.prompt_tokens, 1_400);
+        assert_eq!(s2.completion_tokens, 100);
+        assert_eq!(s2.total_tokens, 1_500);
     }
 }

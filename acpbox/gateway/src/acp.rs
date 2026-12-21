@@ -284,6 +284,8 @@ pub struct AcpUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub total_tokens: u64,
+    pub cached_read_tokens: u64,
+    pub cached_write_tokens: u64,
     pub context_used: Option<u64>,
     pub context_size: Option<u64>,
 }
@@ -298,6 +300,8 @@ pub enum AcpSessionUpdate {
         input_tokens: Option<u64>,
         output_tokens: Option<u64>,
         total_tokens: Option<u64>,
+        cached_read_tokens: Option<u64>,
+        cached_write_tokens: Option<u64>,
     },
     Other(Value),
 }
@@ -1043,9 +1047,20 @@ fn get_opt_u64(obj: &Value, keys: &[&str]) -> Option<u64> {
     None
 }
 
-/// Extract an optional token-like field from the top level of `update` or a nested `update.usage` object.
+/// Extract an optional token-like field from `update`, `update.usage`, or nested `_meta`
+/// usage containers (including Antigravity's `_meta.antigravity.turnUsage`).
 fn parse_token_field(update: &Value, keys: &[&str]) -> Option<u64> {
-    let sources: [Option<&Value>; 2] = [Some(update), update.get("usage")];
+    let meta = update.get("_meta");
+    let antigravity = meta.and_then(|m| m.get("antigravity"));
+    let sources: [Option<&Value>; 7] = [
+        Some(update),
+        update.get("usage"),
+        meta.and_then(|m| m.get("usage")),
+        antigravity.and_then(|a| a.get("turnUsage")),
+        antigravity.and_then(|a| a.get("turn_usage")),
+        meta.and_then(|m| m.get("turnUsage")),
+        meta.and_then(|m| m.get("turn_usage")),
+    ];
     for src in sources.into_iter().flatten() {
         if let Some(v) = get_opt_u64(src, keys) {
             return Some(v);
@@ -1053,6 +1068,36 @@ fn parse_token_field(update: &Value, keys: &[&str]) -> Option<u64> {
     }
     None
 }
+
+const INPUT_TOKEN_KEYS: &[&str] = &[
+    "inputTokens",
+    "input_tokens",
+    "promptTokens",
+    "prompt_tokens",
+];
+const OUTPUT_TOKEN_KEYS: &[&str] = &[
+    "outputTokens",
+    "output_tokens",
+    "completionTokens",
+    "completion_tokens",
+];
+const TOTAL_TOKEN_KEYS: &[&str] = &["totalTokens", "total_tokens"];
+const CACHED_READ_TOKEN_KEYS: &[&str] = &[
+    "cachedReadTokens",
+    "cached_read_tokens",
+    "cacheReadInputTokens",
+    "cache_read_input_tokens",
+    "cachedTokens",
+    "cached_tokens",
+];
+const CACHED_WRITE_TOKEN_KEYS: &[&str] = &[
+    "cachedWriteTokens",
+    "cached_write_tokens",
+    "cacheCreationInputTokens",
+    "cache_creation_input_tokens",
+    "cacheWriteTokens",
+    "cache_write_tokens",
+];
 
 pub fn parse_prompt_usage(result: &Value) -> Option<AcpUsage> {
     let meta = result.get("_meta");
@@ -1065,27 +1110,11 @@ pub fn parse_prompt_usage(result: &Value) -> Option<AcpUsage> {
         .or_else(|| meta.and_then(|m| m.get("turnUsage")))
         .or_else(|| meta.and_then(|m| m.get("turn_usage")))?;
 
-    let input_tokens = get_opt_u64(
-        usage,
-        &[
-            "inputTokens",
-            "input_tokens",
-            "promptTokens",
-            "prompt_tokens",
-        ],
-    )
-    .unwrap_or(0);
-    let output_tokens = get_opt_u64(
-        usage,
-        &[
-            "outputTokens",
-            "output_tokens",
-            "completionTokens",
-            "completion_tokens",
-        ],
-    )
-    .unwrap_or(0);
-    let mut total_tokens = get_opt_u64(usage, &["totalTokens", "total_tokens"]).unwrap_or(0);
+    let input_tokens = get_opt_u64(usage, INPUT_TOKEN_KEYS).unwrap_or(0);
+    let output_tokens = get_opt_u64(usage, OUTPUT_TOKEN_KEYS).unwrap_or(0);
+    let mut total_tokens = get_opt_u64(usage, TOTAL_TOKEN_KEYS).unwrap_or(0);
+    let cached_read_tokens = get_opt_u64(usage, CACHED_READ_TOKEN_KEYS).unwrap_or(0);
+    let cached_write_tokens = get_opt_u64(usage, CACHED_WRITE_TOKEN_KEYS).unwrap_or(0);
     let context_used = get_opt_u64(usage, &["contextUsed", "context_used", "used"]);
     let context_size = get_opt_u64(
         usage,
@@ -1098,13 +1127,23 @@ pub fn parse_prompt_usage(result: &Value) -> Option<AcpUsage> {
         ],
     );
 
-    if total_tokens == 0 && (input_tokens > 0 || output_tokens > 0) {
-        total_tokens = input_tokens.saturating_add(output_tokens);
+    if total_tokens == 0
+        && (input_tokens > 0
+            || output_tokens > 0
+            || cached_read_tokens > 0
+            || cached_write_tokens > 0)
+    {
+        total_tokens = input_tokens
+            .saturating_add(cached_read_tokens)
+            .saturating_add(cached_write_tokens)
+            .saturating_add(output_tokens);
     }
 
     if input_tokens == 0
         && output_tokens == 0
         && total_tokens == 0
+        && cached_read_tokens == 0
+        && cached_write_tokens == 0
         && context_used.is_none()
         && context_size.is_none()
     {
@@ -1115,6 +1154,8 @@ pub fn parse_prompt_usage(result: &Value) -> Option<AcpUsage> {
         input_tokens,
         output_tokens,
         total_tokens,
+        cached_read_tokens,
+        cached_write_tokens,
         context_used,
         context_size,
     })
@@ -1153,31 +1194,19 @@ fn parse_session_update(update: &Value) -> AcpSessionUpdate {
                 ],
             )
             .unwrap_or(0);
-            let input_tokens = parse_token_field(
-                update,
-                &[
-                    "inputTokens",
-                    "input_tokens",
-                    "promptTokens",
-                    "prompt_tokens",
-                ],
-            );
-            let output_tokens = parse_token_field(
-                update,
-                &[
-                    "outputTokens",
-                    "output_tokens",
-                    "completionTokens",
-                    "completion_tokens",
-                ],
-            );
-            let total_tokens = parse_token_field(update, &["totalTokens", "total_tokens"]);
+            let input_tokens = parse_token_field(update, INPUT_TOKEN_KEYS);
+            let output_tokens = parse_token_field(update, OUTPUT_TOKEN_KEYS);
+            let total_tokens = parse_token_field(update, TOTAL_TOKEN_KEYS);
+            let cached_read_tokens = parse_token_field(update, CACHED_READ_TOKEN_KEYS);
+            let cached_write_tokens = parse_token_field(update, CACHED_WRITE_TOKEN_KEYS);
             AcpSessionUpdate::UsageUpdate {
                 used,
                 size,
                 input_tokens,
                 output_tokens,
                 total_tokens,
+                cached_read_tokens,
+                cached_write_tokens,
             }
         }
         _ => AcpSessionUpdate::Other(update.clone()),
@@ -1435,12 +1464,16 @@ mod tests {
                 input_tokens,
                 output_tokens,
                 total_tokens,
+                cached_read_tokens,
+                cached_write_tokens,
             } => {
                 assert_eq!(used, 100);
                 assert_eq!(size, 200);
                 assert_eq!(input_tokens, None);
                 assert_eq!(output_tokens, None);
                 assert_eq!(total_tokens, None);
+                assert_eq!(cached_read_tokens, None);
+                assert_eq!(cached_write_tokens, None);
             }
             other => panic!("expected UsageUpdate, got {other:?}"),
         }
@@ -1503,12 +1536,54 @@ mod tests {
                 input_tokens,
                 output_tokens,
                 total_tokens,
+                ..
             } => {
                 assert_eq!(used, 9);
                 assert_eq!(size, 90);
                 assert_eq!(input_tokens, Some(3));
                 assert_eq!(output_tokens, Some(4));
                 assert_eq!(total_tokens, Some(7));
+            }
+            other => panic!("expected UsageUpdate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_usage_update_from_antigravity_meta_turn_usage_and_cache_tokens() {
+        let update = json!({
+            "sessionUpdate": "usage_update",
+            "used": 12700,
+            "size": 1048576,
+            "_meta": {
+                "antigravity": {
+                    "turnUsage": {
+                        "inputTokens": 14833,
+                        "outputTokens": 321,
+                        "cachedReadTokens": 10110,
+                        "cachedWriteTokens": 50,
+                        "thoughtTokens": 242,
+                        "totalTokens": 25314,
+                    }
+                }
+            }
+        });
+        match parse_session_update(&update) {
+            AcpSessionUpdate::UsageUpdate {
+                used,
+                size,
+                input_tokens,
+                output_tokens,
+                total_tokens,
+                cached_read_tokens,
+                cached_write_tokens,
+            } => {
+                assert_eq!(used, 12700);
+                assert_eq!(size, 1048576);
+                assert_eq!(input_tokens, Some(14833));
+                assert_eq!(output_tokens, Some(321));
+                assert_eq!(total_tokens, Some(25314));
+                assert_eq!(cached_read_tokens, Some(10110));
+                assert_eq!(cached_write_tokens, Some(50));
             }
             other => panic!("expected UsageUpdate, got {other:?}"),
         }

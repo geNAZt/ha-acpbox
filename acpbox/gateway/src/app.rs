@@ -489,7 +489,7 @@ async fn stream_chat_completion(
                         &text,
                         &[],
                         "stop",
-                        include_usage.then_some(usage),
+                        (include_usage && usage.has_token_counts()).then_some(usage),
                     )));
                 }
                 let mut out = String::new();
@@ -504,7 +504,7 @@ async fn stream_chat_completion(
                     &text,
                     &[],
                     "stop",
-                    include_usage.then_some(usage),
+                    (include_usage && usage.has_token_counts()).then_some(usage),
                 ));
                 return Ok(static_sse_response(out));
             }
@@ -528,7 +528,7 @@ async fn stream_chat_completion(
                         &text,
                         &tool_calls,
                         "tool_calls",
-                        include_usage.then_some(usage),
+                        (include_usage && usage.has_token_counts()).then_some(usage),
                     )));
                 }
                 let mut out = String::new();
@@ -559,7 +559,7 @@ async fn stream_chat_completion(
                     &text,
                     &tool_calls,
                     "tool_calls",
-                    include_usage.then_some(usage),
+                    (include_usage && usage.has_token_counts()).then_some(usage),
                 ));
                 return Ok(static_sse_response(out));
             }
@@ -630,6 +630,7 @@ async fn stream_chat_completion(
                     return;
                 }
                 if stop_filter.is_stopped() {
+                    let usage = prepared.turn.last_usage;
                     prepared
                         .finish_prompt_cleanup(Some(&full_text), Some(&full_reasoning))
                         .await;
@@ -638,6 +639,13 @@ async fn stream_chat_completion(
                         &format_chat_chunk(&chat_id, created, &model, json!({}), Some("stop")),
                     )
                     .await;
+                    if include_usage && usage.has_token_counts() {
+                        let _ = send_sse_chunk(
+                            &tx,
+                            &format_usage_chunk(&chat_id, created, &model, usage),
+                        )
+                        .await;
+                    }
                     let _ = send_sse_chunk(&tx, "data: [DONE]\n\n").await;
                     return;
                 }
@@ -691,6 +699,7 @@ async fn stream_chat_completion(
                             return;
                         }
                         if stop_filter.is_stopped() {
+                            let usage = prepared.turn.last_usage;
                             prepared
                                 .finish_prompt_cleanup(Some(&full_text), Some(&full_reasoning))
                                 .await;
@@ -705,6 +714,13 @@ async fn stream_chat_completion(
                                 ),
                             )
                             .await;
+                            if include_usage && usage.has_token_counts() {
+                                let _ = send_sse_chunk(
+                                    &tx,
+                                    &format_usage_chunk(&chat_id, created, &model, usage),
+                                )
+                                .await;
+                            }
                             let _ = send_sse_chunk(&tx, "data: [DONE]\n\n").await;
                             return;
                         }
@@ -773,7 +789,7 @@ async fn stream_chat_completion(
                         ),
                     )
                     .await;
-                    if include_usage {
+                    if include_usage && prepared.turn.last_usage.has_token_counts() {
                         let _ = send_sse_chunk(
                             &tx,
                             &format_usage_chunk(
@@ -816,7 +832,7 @@ async fn stream_chat_completion(
                         &format_chat_chunk(&chat_id, created, &model, json!({}), Some("stop")),
                     )
                     .await;
-                    if include_usage {
+                    if include_usage && usage.has_token_counts() {
                         let _ = send_sse_chunk(
                             &tx,
                             &format_usage_chunk(&chat_id, created, &model, usage),
@@ -1354,12 +1370,25 @@ async fn responses_handler(
                 }
             }
 
-            // Read live from prepared
-            loop {
-                let step_timeout = prepared.step_timeout;
-                let recv_res = tokio::select! {
-                    () = tx.closed() => {
-                        // Client disconnected mid-stream: drop `prepared` so `ActiveStepGuard` cancels ACP.
+            // Handle tool calls or completion already collected during pre-flight without
+            // blocking on `event_rx` until `step_timeout`.
+            let skip_live_loop = if !tool_calls.is_empty() {
+                for (idx, tc) in tool_calls.iter().enumerate() {
+                    let tc_ev = json!({
+                        "type": "response.tool_call",
+                        "index": idx,
+                        "id": tc.id,
+                        "call_id": tc.id,
+                        "name": tc.function.name,
+                        "arguments": tc.function.arguments,
+                    });
+                    if send_sse_chunk(
+                        &tx,
+                        &format!("event: response.tool_call\ndata: {tc_ev}\n\n"),
+                    )
+                    .await
+                    .is_err()
+                    {
                         prepared.finish_prompt_cleanup(None, None).await;
                         cancel_watcher.abort();
                         stream_sessions
@@ -1367,78 +1396,25 @@ async fn responses_handler(
                             .await;
                         return;
                     }
-                    // `POST /v1/responses/{id}/cancel` fired: finish cleanly with a
-                    // cancelled response and drop `prepared` so `ActiveStepGuard`
-                    // cancels the ACP turn.
-                    r = cancel_watch.changed() => {
-                        if r.is_ok() {
-                            let usage = prepared.turn.last_usage;
-                            let mut val = serde_json::to_value(new_response_with_id(
-                                stream_response_id.clone(),
-                                &stream_model,
-                                &full_text,
-                                &tool_calls,
-                                &stream_chat_id,
-                                usage,
-                                None,
-                            ))
-                            .unwrap_or_default();
-                            attach_responses_reasoning(&mut val, &reasoning_text);
-                            val["status"] = json!("cancelled");
-                            val["incomplete_details"] = json!({ "reason": "cancelled" });
-                            let mut recorded_transcript = stream_full_messages.clone();
-                            recorded_transcript.push(NormalizedMessage::Assistant {
-                                text: full_text.clone(),
-                                tool_calls: tool_calls.clone(),
-                            });
-                            stream_sessions.remember_response_history(
-                                stream_response_id.clone(),
-                                Some(stream_mcp_session_id),
-                                recorded_transcript,
-                            );
-                            stream_sessions
-                                .store_response_object(stream_response_id.clone(), val.clone())
-                                .await;
-                            let cancelled_ev = json!({
-                                "type": "response.cancelled",
-                                "response": val,
-                            });
-                            let _ = send_sse_chunk(
-                                &tx,
-                                &format!("event: response.cancelled\ndata: {cancelled_ev}\n\n"),
-                            )
-                            .await;
-                        }
-                        prepared.finish_prompt_cleanup(None, None).await;
-                        cancel_watcher.abort();
-                        stream_sessions
-                            .unregister_active_response(&stream_response_id)
-                            .await;
-                        return;
-                    }
-                    res = tokio::time::timeout(step_timeout, prepared.turn.event_rx.recv()) => res,
-                };
+                }
+                prepared.guard.disarm();
+                true
+            } else if stream_preflight_finished {
+                prepared
+                    .finish_prompt_cleanup(Some(&full_text), Some(&reasoning_text))
+                    .await;
+                true
+            } else {
+                false
+            };
 
-                match recv_res {
-                    Ok(Some(PromptEvent::TextDelta(chunk))) => {
-                        if chunk.is_empty() {
-                            continue;
-                        }
-                        full_text.push_str(&chunk);
-                        let delta_ev = json!({
-                            "type": "response.output_text.delta",
-                            "response_id": stream_response_id.clone(),
-                            "output_index": 0,
-                            "content_index": 0,
-                            "delta": chunk,
-                        });
-                        if send_sse_chunk(
-                            &tx,
-                            &format!("event: response.output_text.delta\ndata: {delta_ev}\n\n"),
-                        )
-                        .await
-                        .is_err()
-                        {
+            // Read live from prepared
+            if !skip_live_loop {
+                loop {
+                    let step_timeout = prepared.step_timeout;
+                    let recv_res = tokio::select! {
+                        () = tx.closed() => {
+                            // Client disconnected mid-stream: drop `prepared` so `ActiveStepGuard` cancels ACP.
                             prepared.finish_prompt_cleanup(None, None).await;
                             cancel_watcher.abort();
                             stream_sessions
@@ -1446,26 +1422,48 @@ async fn responses_handler(
                                 .await;
                             return;
                         }
-                    }
-                    Ok(Some(PromptEvent::ReasoningDelta(chunk))) => {
-                        if chunk.is_empty() {
-                            continue;
-                        }
-                        reasoning_text.push_str(&chunk);
-                        let delta_ev = json!({
-                            "type": "response.reasoning_summary_text.delta",
-                            "response_id": stream_response_id.clone(),
-                            "delta": chunk,
-                        });
-                        if send_sse_chunk(
-                            &tx,
-                            &format!(
-                                "event: response.reasoning_summary_text.delta\ndata: {delta_ev}\n\n"
-                            ),
-                        )
-                        .await
-                        .is_err()
-                        {
+                        // `POST /v1/responses/{id}/cancel` fired: finish cleanly with a
+                        // cancelled response and drop `prepared` so `ActiveStepGuard`
+                        // cancels the ACP turn.
+                        r = cancel_watch.changed() => {
+                            if r.is_ok() {
+                                let usage = prepared.turn.last_usage;
+                                let mut val = serde_json::to_value(new_response_with_id(
+                                    stream_response_id.clone(),
+                                    &stream_model,
+                                    &full_text,
+                                    &tool_calls,
+                                    &stream_chat_id,
+                                    usage,
+                                    None,
+                                ))
+                                .unwrap_or_default();
+                                attach_responses_reasoning(&mut val, &reasoning_text);
+                                val["status"] = json!("cancelled");
+                                val["incomplete_details"] = json!({ "reason": "cancelled" });
+                                let mut recorded_transcript = stream_full_messages.clone();
+                                recorded_transcript.push(NormalizedMessage::Assistant {
+                                    text: full_text.clone(),
+                                    tool_calls: tool_calls.clone(),
+                                });
+                                stream_sessions.remember_response_history(
+                                    stream_response_id.clone(),
+                                    Some(stream_mcp_session_id),
+                                    recorded_transcript,
+                                );
+                                stream_sessions
+                                    .store_response_object(stream_response_id.clone(), val.clone())
+                                    .await;
+                                let cancelled_ev = json!({
+                                    "type": "response.cancelled",
+                                    "response": val,
+                                });
+                                let _ = send_sse_chunk(
+                                    &tx,
+                                    &format!("event: response.cancelled\ndata: {cancelled_ev}\n\n"),
+                                )
+                                .await;
+                            }
                             prepared.finish_prompt_cleanup(None, None).await;
                             cancel_watcher.abort();
                             stream_sessions
@@ -1473,23 +1471,21 @@ async fn responses_handler(
                                 .await;
                             return;
                         }
-                    }
-                    Ok(Some(PromptEvent::Usage(u))) => {
-                        prepared.turn.last_usage.merge(u);
-                    }
-                    Ok(Some(PromptEvent::ToolCall(first_call))) => {
-                        let mut extra_text = String::new();
-                        let new_tool_calls = prepared
-                            .coalesce_tool_calls(first_call, &mut extra_text)
-                            .await;
-                        if !extra_text.is_empty() {
-                            full_text.push_str(&extra_text);
+                        res = tokio::time::timeout(step_timeout, prepared.turn.event_rx.recv()) => res,
+                    };
+
+                    match recv_res {
+                        Ok(Some(PromptEvent::TextDelta(chunk))) => {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            full_text.push_str(&chunk);
                             let delta_ev = json!({
                                 "type": "response.output_text.delta",
                                 "response_id": stream_response_id.clone(),
                                 "output_index": 0,
                                 "content_index": 0,
-                                "delta": extra_text,
+                                "delta": chunk,
                             });
                             if send_sse_chunk(
                                 &tx,
@@ -1506,20 +1502,21 @@ async fn responses_handler(
                                 return;
                             }
                         }
-
-                        // Emit tool call events
-                        for (idx, tc) in new_tool_calls.iter().enumerate() {
-                            let tc_ev = json!({
-                                "type": "response.tool_call",
-                                "index": idx,
-                                "id": tc.id,
-                                "call_id": tc.id,
-                                "name": tc.function.name,
-                                "arguments": tc.function.arguments,
+                        Ok(Some(PromptEvent::ReasoningDelta(chunk))) => {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            reasoning_text.push_str(&chunk);
+                            let delta_ev = json!({
+                                "type": "response.reasoning_summary_text.delta",
+                                "response_id": stream_response_id.clone(),
+                                "delta": chunk,
                             });
                             if send_sse_chunk(
                                 &tx,
-                                &format!("event: response.tool_call\ndata: {tc_ev}\n\n"),
+                                &format!(
+                                "event: response.reasoning_summary_text.delta\ndata: {delta_ev}\n\n"
+                            ),
                             )
                             .await
                             .is_err()
@@ -1532,117 +1529,83 @@ async fn responses_handler(
                                 return;
                             }
                         }
-
-                        tool_calls = new_tool_calls;
-                        // Disarm guard BEFORE final chunks so the suspended session survives after stream EOF.
-                        prepared.guard.disarm();
-                        break;
-                    }
-                    Ok(Some(PromptEvent::Finished(Ok(_stop_reason)))) => {
-                        if let Some(followup) = prepared.trailing_followup.take() {
-                            prepared.spawn_followup(followup);
-                            continue;
+                        Ok(Some(PromptEvent::Usage(u))) => {
+                            prepared.turn.last_usage.merge(u);
                         }
-                        let usage = prepared.turn.last_usage;
-                        prepared
-                            .finish_prompt_cleanup(Some(&full_text), Some(&reasoning_text))
-                            .await;
-
-                        // Build final response
-                        let mut val = serde_json::to_value(new_response_with_id(
-                            stream_response_id.clone(),
-                            &stream_model,
-                            &full_text,
-                            &tool_calls,
-                            &stream_chat_id,
-                            usage,
-                            None,
-                        ))
-                        .unwrap_or_default();
-                        attach_responses_reasoning(&mut val, &reasoning_text);
-
-                        // Record history
-                        let mut recorded_transcript = stream_full_messages.clone();
-                        recorded_transcript.push(NormalizedMessage::Assistant {
-                            text: full_text.clone(),
-                            tool_calls: tool_calls.clone(),
-                        });
-                        stream_sessions.remember_response_history(
-                            stream_response_id.clone(),
-                            Some(stream_mcp_session_id),
-                            recorded_transcript,
-                        );
-                        stream_sessions
-                            .store_response_object(stream_response_id.clone(), val.clone())
-                            .await;
-
-                        let completed_ev = json!({
-                            "type": "response.completed",
-                            "response": val,
-                        });
-                        let _ = send_sse_chunk(
-                            &tx,
-                            &format!("event: response.completed\ndata: {completed_ev}\n\n"),
-                        )
-                        .await;
-                        cancel_watcher.abort();
-                        stream_sessions
-                            .unregister_active_response(&stream_response_id)
-                            .await;
-                        return;
-                    }
-                    Ok(Some(PromptEvent::Finished(Err(err_msg)))) => {
-                        prepared.finish_prompt_cleanup(None, None).await;
-                        if full_text.is_empty() && reasoning_text.is_empty() {
-                            let err_ev = json!({
-                                "type": "error",
-                                "error": {
-                                    "message": err_msg,
-                                    "type": "server_error",
+                        Ok(Some(PromptEvent::ToolCall(first_call))) => {
+                            let mut extra_text = String::new();
+                            let new_tool_calls = prepared
+                                .coalesce_tool_calls(first_call, &mut extra_text)
+                                .await;
+                            if !extra_text.is_empty() {
+                                full_text.push_str(&extra_text);
+                                let delta_ev = json!({
+                                    "type": "response.output_text.delta",
+                                    "response_id": stream_response_id.clone(),
+                                    "output_index": 0,
+                                    "content_index": 0,
+                                    "delta": extra_text,
+                                });
+                                if send_sse_chunk(
+                                    &tx,
+                                    &format!(
+                                        "event: response.output_text.delta\ndata: {delta_ev}\n\n"
+                                    ),
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    prepared.finish_prompt_cleanup(None, None).await;
+                                    cancel_watcher.abort();
+                                    stream_sessions
+                                        .unregister_active_response(&stream_response_id)
+                                        .await;
+                                    return;
                                 }
-                            });
-                            let _ =
-                                send_sse_chunk(&tx, &format!("event: error\ndata: {err_ev}\n\n"))
-                                    .await;
-                        } else {
-                            // Emit what we have as completed
-                            let usage = prepared.turn.last_usage;
-                            let mut val = serde_json::to_value(new_response_with_id(
-                                stream_response_id.clone(),
-                                &stream_model,
-                                &full_text,
-                                &tool_calls,
-                                &stream_chat_id,
-                                usage,
-                                None,
-                            ))
-                            .unwrap_or_default();
-                            attach_responses_reasoning(&mut val, &reasoning_text);
-                            let completed_ev = json!({
-                                "type": "response.completed",
-                                "response": val,
-                            });
-                            let _ = send_sse_chunk(
-                                &tx,
-                                &format!("event: response.completed\ndata: {completed_ev}\n\n"),
-                            )
-                            .await;
+                            }
+
+                            // Emit tool call events
+                            for (idx, tc) in new_tool_calls.iter().enumerate() {
+                                let tc_ev = json!({
+                                    "type": "response.tool_call",
+                                    "index": idx,
+                                    "id": tc.id,
+                                    "call_id": tc.id,
+                                    "name": tc.function.name,
+                                    "arguments": tc.function.arguments,
+                                });
+                                if send_sse_chunk(
+                                    &tx,
+                                    &format!("event: response.tool_call\ndata: {tc_ev}\n\n"),
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    prepared.finish_prompt_cleanup(None, None).await;
+                                    cancel_watcher.abort();
+                                    stream_sessions
+                                        .unregister_active_response(&stream_response_id)
+                                        .await;
+                                    return;
+                                }
+                            }
+
+                            tool_calls = new_tool_calls;
+                            // Disarm guard BEFORE final chunks so the suspended session survives after stream EOF.
+                            prepared.guard.disarm();
+                            break;
                         }
-                        cancel_watcher.abort();
-                        stream_sessions
-                            .unregister_active_response(&stream_response_id)
-                            .await;
-                        return;
-                    }
-                    Ok(None) | Err(_) => {
-                        // The pre-flight loop may have already consumed `Finished(Ok(_))`,
-                        // closing the event channel before the live loop saw it. Emit the
-                        // completed response so the stream always terminates with one.
-                        if stream_preflight_finished {
+                        Ok(Some(PromptEvent::Finished(Ok(_stop_reason)))) => {
+                            if let Some(followup) = prepared.trailing_followup.take() {
+                                prepared.spawn_followup(followup);
+                                continue;
+                            }
+                            let usage = prepared.turn.last_usage;
                             prepared
                                 .finish_prompt_cleanup(Some(&full_text), Some(&reasoning_text))
                                 .await;
-                            let usage = prepared.turn.last_usage;
+
+                            // Build final response
                             let mut val = serde_json::to_value(new_response_with_id(
                                 stream_response_id.clone(),
                                 &stream_model,
@@ -1654,6 +1617,8 @@ async fn responses_handler(
                             ))
                             .unwrap_or_default();
                             attach_responses_reasoning(&mut val, &reasoning_text);
+
+                            // Record history
                             let mut recorded_transcript = stream_full_messages.clone();
                             recorded_transcript.push(NormalizedMessage::Assistant {
                                 text: full_text.clone(),
@@ -1667,6 +1632,7 @@ async fn responses_handler(
                             stream_sessions
                                 .store_response_object(stream_response_id.clone(), val.clone())
                                 .await;
+
                             let completed_ev = json!({
                                 "type": "response.completed",
                                 "response": val,
@@ -1676,14 +1642,108 @@ async fn responses_handler(
                                 &format!("event: response.completed\ndata: {completed_ev}\n\n"),
                             )
                             .await;
-                        } else {
-                            prepared.finish_prompt_cleanup(None, None).await;
+                            cancel_watcher.abort();
+                            stream_sessions
+                                .unregister_active_response(&stream_response_id)
+                                .await;
+                            return;
                         }
-                        cancel_watcher.abort();
-                        stream_sessions
-                            .unregister_active_response(&stream_response_id)
-                            .await;
-                        return;
+                        Ok(Some(PromptEvent::Finished(Err(err_msg)))) => {
+                            prepared.finish_prompt_cleanup(None, None).await;
+                            if full_text.is_empty() && reasoning_text.is_empty() {
+                                let err_ev = json!({
+                                    "type": "error",
+                                    "error": {
+                                        "message": err_msg,
+                                        "type": "server_error",
+                                    }
+                                });
+                                let _ = send_sse_chunk(
+                                    &tx,
+                                    &format!("event: error\ndata: {err_ev}\n\n"),
+                                )
+                                .await;
+                            } else {
+                                // Emit what we have as completed
+                                let usage = prepared.turn.last_usage;
+                                let mut val = serde_json::to_value(new_response_with_id(
+                                    stream_response_id.clone(),
+                                    &stream_model,
+                                    &full_text,
+                                    &tool_calls,
+                                    &stream_chat_id,
+                                    usage,
+                                    None,
+                                ))
+                                .unwrap_or_default();
+                                attach_responses_reasoning(&mut val, &reasoning_text);
+                                let completed_ev = json!({
+                                    "type": "response.completed",
+                                    "response": val,
+                                });
+                                let _ = send_sse_chunk(
+                                    &tx,
+                                    &format!("event: response.completed\ndata: {completed_ev}\n\n"),
+                                )
+                                .await;
+                            }
+                            cancel_watcher.abort();
+                            stream_sessions
+                                .unregister_active_response(&stream_response_id)
+                                .await;
+                            return;
+                        }
+                        Ok(None) | Err(_) => {
+                            // The pre-flight loop may have already consumed `Finished(Ok(_))`,
+                            // closing the event channel before the live loop saw it. Emit the
+                            // completed response so the stream always terminates with one.
+                            if stream_preflight_finished {
+                                prepared
+                                    .finish_prompt_cleanup(Some(&full_text), Some(&reasoning_text))
+                                    .await;
+                                let usage = prepared.turn.last_usage;
+                                let mut val = serde_json::to_value(new_response_with_id(
+                                    stream_response_id.clone(),
+                                    &stream_model,
+                                    &full_text,
+                                    &tool_calls,
+                                    &stream_chat_id,
+                                    usage,
+                                    None,
+                                ))
+                                .unwrap_or_default();
+                                attach_responses_reasoning(&mut val, &reasoning_text);
+                                let mut recorded_transcript = stream_full_messages.clone();
+                                recorded_transcript.push(NormalizedMessage::Assistant {
+                                    text: full_text.clone(),
+                                    tool_calls: tool_calls.clone(),
+                                });
+                                stream_sessions.remember_response_history(
+                                    stream_response_id.clone(),
+                                    Some(stream_mcp_session_id),
+                                    recorded_transcript,
+                                );
+                                stream_sessions
+                                    .store_response_object(stream_response_id.clone(), val.clone())
+                                    .await;
+                                let completed_ev = json!({
+                                    "type": "response.completed",
+                                    "response": val,
+                                });
+                                let _ = send_sse_chunk(
+                                    &tx,
+                                    &format!("event: response.completed\ndata: {completed_ev}\n\n"),
+                                )
+                                .await;
+                            } else {
+                                prepared.finish_prompt_cleanup(None, None).await;
+                            }
+                            cancel_watcher.abort();
+                            stream_sessions
+                                .unregister_active_response(&stream_response_id)
+                                .await;
+                            return;
+                        }
                     }
                 }
             }
