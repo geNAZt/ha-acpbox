@@ -22,8 +22,9 @@ use crate::mcp::{McpToolDef, McpToolResult, PendingToolCall, MCP_SERVER_NAME};
 use crate::openai::{ToolCallFunction, ToolCallItem, Usage};
 use crate::prompt::{
     acp_prompt_text_bytes, build_delta_acp_blocks_with_options,
-    build_initial_acp_blocks_with_options, build_native_system_prompt, fingerprint_assistant_reply,
-    fingerprint_messages, fingerprints_match_prefix, NormalizedMessage, PromptAttachment,
+    build_delta_acp_blocks_with_tool_transition, build_initial_acp_blocks_with_options,
+    build_native_system_prompt, fingerprint_assistant_reply, fingerprint_messages,
+    match_committed_prefix, match_suspended_prefix, NormalizedMessage, PromptAttachment,
     MAX_ACP_PROMPT_TEXT_BYTES,
 };
 use crate::session_store::{ArchivedSessionMeta, SessionStore};
@@ -1005,8 +1006,156 @@ impl SessionManager {
             self.evict_sessions_with_key(key).await;
         }
 
+        // Log diagnostics when a multi-turn request could not reuse any live or archived session.
+        self.log_multi_turn_session_miss(&input, &incoming_fingerprints);
+
         // 4. Create a brand new session + temporary MCP endpoint.
         self.start_fresh_session(input, incoming_fingerprints).await
+    }
+
+    fn log_multi_turn_session_miss(
+        &self,
+        input: &TurnInput<'_>,
+        incoming_fingerprints: &[String],
+    ) {
+        let Some(inc_start) = incoming_fingerprints
+            .iter()
+            .position(|fp| !fp.starts_with("sys:"))
+        else {
+            return;
+        };
+        let inc_conv = &incoming_fingerprints[inc_start..];
+        if inc_conv.len() <= 1 {
+            return;
+        }
+
+        let live_sessions: Vec<Arc<SessionState>> = self
+            .sessions
+            .read()
+            .map(|m| m.values().filter(|s| !s.is_closed()).cloned().collect())
+            .unwrap_or_default();
+        let archived_sessions = self.session_store.snapshot_for_diagnostics();
+
+        struct BestMiss {
+            source: &'static str,
+            sid: String,
+            shared_prefix: usize,
+            cand_conv_len: usize,
+            first_mismatch_idx: Option<usize>,
+            cand_tools: usize,
+            has_reasoning: bool,
+            busy: bool,
+            key_mismatch: bool,
+        }
+
+        let mut best: Option<BestMiss> = None;
+        let mut consider = |source: &'static str,
+                            sid: String,
+                            session_key: Option<&str>,
+                            fps: &[String],
+                            cand_tools: usize,
+                            has_reasoning: bool,
+                            busy: bool| {
+            let key_mismatch = match input.session_key.as_deref() {
+                Some(k) => session_key.is_some_and(|ck| ck != k),
+                None => session_key.is_some(),
+            };
+            let Some(c_start) = fps.iter().position(|fp| !fp.starts_with("sys:")) else {
+                return;
+            };
+            let c_conv = &fps[c_start..];
+            let mut shared = 0usize;
+            while shared < c_conv.len()
+                && shared < inc_conv.len()
+                && c_conv[shared] == inc_conv[shared]
+            {
+                shared += 1;
+            }
+            let first_mismatch_idx = if shared < c_conv.len() && shared < inc_conv.len() {
+                Some(inc_start + shared)
+            } else {
+                None
+            };
+            let better = match &best {
+                None => true,
+                Some(cur) => (shared, c_conv.len()) > (cur.shared_prefix, cur.cand_conv_len),
+            };
+            if better {
+                best = Some(BestMiss {
+                    source,
+                    sid,
+                    shared_prefix: shared,
+                    cand_conv_len: c_conv.len(),
+                    first_mismatch_idx,
+                    cand_tools,
+                    has_reasoning,
+                    busy,
+                    key_mismatch,
+                });
+            }
+        };
+
+        for s in &live_sessions {
+            let sid = s.acp_session_id();
+            let tools_len = s.mcp_tools().len();
+            if let Ok(t) = s.turn.try_lock() {
+                let busy = t.prompt_active || !t.inflight_calls.is_empty();
+                let fps = if !t.committed_fingerprints.is_empty() {
+                    &t.committed_fingerprints
+                } else {
+                    &t.suspended_fingerprints
+                };
+                consider(
+                    "live",
+                    sid,
+                    s.session_key.as_deref(),
+                    fps,
+                    tools_len,
+                    t.committed_last_reasoning.is_some(),
+                    busy,
+                );
+            }
+        }
+        for a in &archived_sessions {
+            consider(
+                "archived",
+                a.acp_session_id.clone(),
+                a.session_key.as_deref(),
+                &a.committed_fingerprints,
+                a.tools.len(),
+                a.last_assistant_reasoning.is_some(),
+                false,
+            );
+        }
+
+        if let Some(b) = best {
+            tracing::info!(
+                incoming_msgs = incoming_fingerprints.len(),
+                incoming_conv_msgs = inc_conv.len(),
+                incoming_tools = input.mcp_tools.len(),
+                live_sessions = live_sessions.len(),
+                archived_sessions = archived_sessions.len(),
+                best_source = b.source,
+                best_sid = %b.sid,
+                best_shared_conv_prefix = b.shared_prefix,
+                best_cand_conv_msgs = b.cand_conv_len,
+                first_mismatch_idx = ?b.first_mismatch_idx,
+                best_cand_tools = b.cand_tools,
+                best_has_reasoning = b.has_reasoning,
+                best_busy = b.busy,
+                best_key_mismatch = b.key_mismatch,
+                "multi-turn request missed existing sessions; starting fresh session"
+            );
+        } else {
+            tracing::info!(
+                incoming_msgs = incoming_fingerprints.len(),
+                incoming_conv_msgs = inc_conv.len(),
+                incoming_tools = input.mcp_tools.len(),
+                live_sessions = live_sessions.len(),
+                archived_sessions = archived_sessions.len(),
+                "multi-turn request found no candidate sessions; starting fresh session"
+            );
+        }
     }
 
     async fn try_resume_suspended_tool_turn(
@@ -1142,8 +1291,11 @@ impl SessionManager {
         candidates.sort_by(|a, b| {
             let a_key_match = input.session_key.is_some() && a.session_key == input.session_key;
             let b_key_match = input.session_key.is_some() && b.session_key == input.session_key;
+            let a_tools_match = a.mcp_tools() == input.mcp_tools;
+            let b_tools_match = b.mcp_tools() == input.mcp_tools;
             b_key_match
                 .cmp(&a_key_match)
+                .then_with(|| b_tools_match.cmp(&a_tools_match))
                 .then_with(|| b.last_active_ms().cmp(&a.last_active_ms()))
         });
 
@@ -1156,9 +1308,6 @@ impl SessionManager {
                 continue;
             }
 
-            if candidate.mcp_tools() != input.mcp_tools {
-                continue;
-            }
             if candidate.agent.is_dead().await {
                 continue;
             }
@@ -1169,21 +1318,15 @@ impl SessionManager {
             if turn.inflight_calls.is_empty() || turn.suspended_fingerprints.is_empty() {
                 continue;
             }
-            if !turn
-                .suspended_fingerprints
-                .iter()
-                .any(|fp| !fp.starts_with("sys:"))
-            {
+            let Some(delta_start) =
+                match_suspended_prefix(&turn.suspended_fingerprints, incoming_fingerprints)
+            else {
                 continue;
-            }
-            if !incoming_fingerprints.starts_with(&turn.suspended_fingerprints) {
-                continue;
-            }
+            };
 
-            let suspended_len = turn.suspended_fingerprints.len();
             let retry_msg;
-            let delta_slice: &[NormalizedMessage] = if suspended_len < input.messages.len() {
-                &input.messages[suspended_len..]
+            let delta_slice: &[NormalizedMessage] = if delta_start < input.messages.len() {
+                &input.messages[delta_start..]
             } else {
                 retry_msg = [NormalizedMessage::User {
                     text: "The previous tool call was interrupted before completing. Continue from where you left off."
@@ -1193,9 +1336,12 @@ impl SessionManager {
                 &retry_msg
             };
 
-            let delta_blocks = build_delta_acp_blocks_with_options(
+            let prev_had_tools = !candidate.mcp_tools().is_empty();
+            let now_has_tools = !input.mcp_tools.is_empty();
+            let delta_blocks = build_delta_acp_blocks_with_tool_transition(
                 delta_slice,
-                !input.mcp_tools.is_empty(),
+                prev_had_tools,
+                now_has_tools,
                 input.tool_choice,
                 input.parallel_tool_calls,
                 input.response_format,
@@ -1259,9 +1405,12 @@ impl SessionManager {
 
             // 4. Reuse the same live ACP session with only the delta messages.
             candidate.touch();
+            candidate.set_mcp_tools(input.mcp_tools.clone());
             warn_unsupported_attachments(candidate.agent.capabilities(), delta_slice);
-            if !input.mcp_tools.is_empty() {
+            if now_has_tools {
                 candidate.worker.acquire_turn_slot(&candidate).await;
+            } else {
+                candidate.worker.release_turn_slot(&mcp_id).await;
             }
             if !input.model.is_empty() && turn.current_model != input.model {
                 let meta = candidate
@@ -1320,12 +1469,15 @@ impl SessionManager {
             .map(|map| map.values().filter(|s| !s.is_closed()).cloned().collect())
             .unwrap_or_default();
 
-        // Prefer matching explicit session_key first, then most recently active.
+        // Prefer matching explicit session_key first, then exact tool match, then most recently active.
         candidates.sort_by(|a, b| {
             let a_key_match = input.session_key.is_some() && a.session_key == input.session_key;
             let b_key_match = input.session_key.is_some() && b.session_key == input.session_key;
+            let a_tools_match = a.mcp_tools() == input.mcp_tools;
+            let b_tools_match = b.mcp_tools() == input.mcp_tools;
             b_key_match
                 .cmp(&a_key_match)
+                .then_with(|| b_tools_match.cmp(&a_tools_match))
                 .then_with(|| b.last_active_ms().cmp(&a.last_active_ms()))
         });
 
@@ -1338,9 +1490,6 @@ impl SessionManager {
                 continue;
             }
 
-            if candidate.mcp_tools() != input.mcp_tools {
-                continue;
-            }
             if candidate.agent.is_dead().await {
                 continue;
             }
@@ -1352,31 +1501,34 @@ impl SessionManager {
                 continue;
             }
 
-            if !fingerprints_match_prefix(
+            let Some(delta_start) = match_committed_prefix(
                 &turn.committed_fingerprints,
                 incoming_fingerprints,
                 turn.committed_last_reasoning.as_deref(),
-            ) {
+            ) else {
                 continue;
-            }
-            let committed_len = turn.committed_fingerprints.len();
+            };
 
-            let delta_blocks = build_delta_acp_blocks_with_options(
-                &input.messages[committed_len..],
-                !input.mcp_tools.is_empty(),
+            let prev_had_tools = !candidate.mcp_tools().is_empty();
+            let now_has_tools = !input.mcp_tools.is_empty();
+            let delta_blocks = build_delta_acp_blocks_with_tool_transition(
+                &input.messages[delta_start..],
+                prev_had_tools,
+                now_has_tools,
                 input.tool_choice,
                 input.parallel_tool_calls,
                 input.response_format,
             );
             validate_acp_prompt_size(&delta_blocks, false)?;
 
-            // Prefix matches! Switch model if changed and send only the delta messages.
+            // Prefix matches! Update tools if changed, switch model if changed, and send only the delta messages.
             candidate.touch();
+            candidate.set_mcp_tools(input.mcp_tools.clone());
             warn_unsupported_attachments(
                 candidate.agent.capabilities(),
-                &input.messages[committed_len..],
+                &input.messages[delta_start..],
             );
-            if !input.mcp_tools.is_empty() {
+            if now_has_tools {
                 candidate.worker.acquire_turn_slot(&candidate).await;
             }
             let acp_sid = candidate.acp_session_id();
@@ -1440,12 +1592,15 @@ impl SessionManager {
             .map(|map| map.values().filter(|s| !s.is_closed()).cloned().collect())
             .unwrap_or_default();
 
-        // Prefer matching explicit session_key first, then most recently active.
+        // Prefer matching explicit session_key first, then exact tool match, then most recently active.
         candidates.sort_by(|a, b| {
             let a_key_match = input.session_key.is_some() && a.session_key == input.session_key;
             let b_key_match = input.session_key.is_some() && b.session_key == input.session_key;
+            let a_tools_match = a.mcp_tools() == input.mcp_tools;
+            let b_tools_match = b.mcp_tools() == input.mcp_tools;
             b_key_match
                 .cmp(&a_key_match)
+                .then_with(|| b_tools_match.cmp(&a_tools_match))
                 .then_with(|| b.last_active_ms().cmp(&a.last_active_ms()))
         });
 
@@ -1458,9 +1613,6 @@ impl SessionManager {
                 continue;
             }
 
-            if candidate.mcp_tools() != input.mcp_tools {
-                continue;
-            }
             if !candidate.agent.capabilities().session_fork {
                 continue;
             }
@@ -1482,17 +1634,18 @@ impl SessionManager {
                 )
             };
 
-            if !fingerprints_match_prefix(
+            let Some(delta_start) = match_committed_prefix(
                 &parent_committed,
                 incoming_fingerprints,
                 parent_reasoning.as_deref(),
-            ) {
+            ) else {
                 continue;
-            }
-            let committed_len = parent_committed.len();
+            };
+            let prev_had_tools = !candidate.mcp_tools().is_empty();
             let with_mcp_tools = !input.mcp_tools.is_empty();
-            let delta_blocks = build_delta_acp_blocks_with_options(
-                &input.messages[committed_len..],
+            let delta_blocks = build_delta_acp_blocks_with_tool_transition(
+                &input.messages[delta_start..],
+                prev_had_tools,
                 with_mcp_tools,
                 input.tool_choice,
                 input.parallel_tool_calls,
@@ -1572,7 +1725,7 @@ impl SessionManager {
             }
             warn_unsupported_attachments(
                 candidate.agent.capabilities(),
-                &input.messages[committed_len..],
+                &input.messages[delta_start..],
             );
 
             spawn_prompt_on_session(&session, &mut turn, delta_blocks);
@@ -1604,7 +1757,7 @@ impl SessionManager {
             return Ok(None);
         }
 
-        let Some(meta) = self.session_store.find_and_claim(
+        let Some((meta, delta_start)) = self.session_store.find_and_claim(
             input.session_key.as_deref(),
             &input.mcp_tools,
             incoming_fingerprints,
@@ -1612,10 +1765,11 @@ impl SessionManager {
             return Ok(None);
         };
 
-        let committed_len = meta.committed_fingerprints.len();
+        let prev_had_tools = !meta.tools.is_empty();
         let with_mcp_tools = !input.mcp_tools.is_empty();
-        let delta_blocks = build_delta_acp_blocks_with_options(
-            &input.messages[committed_len..],
+        let delta_blocks = build_delta_acp_blocks_with_tool_transition(
+            &input.messages[delta_start..],
+            prev_had_tools,
             with_mcp_tools,
             input.tool_choice,
             input.parallel_tool_calls,
@@ -1754,7 +1908,7 @@ impl SessionManager {
                 .select_thought_level(&sid, &meta2, effort, Duration::from_secs(15))
                 .await;
         }
-        warn_unsupported_attachments(agent.capabilities(), &input.messages[committed_len..]);
+        warn_unsupported_attachments(agent.capabilities(), &input.messages[delta_start..]);
 
         spawn_prompt_on_session(&session, &mut turn, delta_blocks);
 

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::mcp::McpToolDef;
-use crate::prompt::fingerprints_match_prefix;
+use crate::prompt::match_committed_prefix;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchivedSessionMeta {
@@ -247,28 +247,40 @@ impl SessionStore {
         session_key: Option<&str>,
         tools: &[McpToolDef],
         incoming_fingerprints: &[String],
-    ) -> Option<ArchivedSessionMeta> {
+    ) -> Option<(ArchivedSessionMeta, usize)> {
         let mut entries = self.entries.write().unwrap();
-        let candidate_id = entries
+        let best = entries
             .values()
             .filter(|e| match session_key {
                 Some(k) => e.session_key.as_deref() == Some(k),
                 None => e.session_key.is_none(),
             })
-            .filter(|e| e.tools.as_slice() == tools)
-            .filter(|e| {
-                fingerprints_match_prefix(
+            .filter_map(|e| {
+                let delta_start = match_committed_prefix(
                     &e.committed_fingerprints,
                     incoming_fingerprints,
                     e.last_assistant_reasoning.as_deref(),
-                )
+                )?;
+                let tools_exact = e.tools.as_slice() == tools;
+                Some((
+                    e.acp_session_id.clone(),
+                    delta_start,
+                    tools_exact,
+                    e.committed_fingerprints.len(),
+                    e.last_active_ms,
+                ))
             })
-            .max_by(|a, b| {
-                (a.committed_fingerprints.len(), a.last_active_ms)
-                    .cmp(&(b.committed_fingerprints.len(), b.last_active_ms))
-            })
-            .map(|e| e.acp_session_id.clone());
-        candidate_id.and_then(|id| entries.remove(&id))
+            .max_by(|a, b| (a.3, a.2, a.4).cmp(&(b.3, b.2, b.4)))
+            .map(|(id, delta_start, ..)| (id, delta_start));
+        best.and_then(|(id, delta_start)| entries.remove(&id).map(|meta| (meta, delta_start)))
+    }
+
+    /// Return a lightweight snapshot of archived metadata for diagnostic logging on session miss.
+    pub fn snapshot_for_diagnostics(&self) -> Vec<ArchivedSessionMeta> {
+        self.entries
+            .read()
+            .map(|e| e.values().cloned().collect())
+            .unwrap_or_default()
     }
 
     pub fn restore_claim(&self, meta: ArchivedSessionMeta) {
@@ -455,18 +467,17 @@ mod tests {
         drop(store);
 
         let reopened = SessionStore::open(root.clone());
-        // find via claim path (tools match + fingerprints prefix rule requires incoming > committed)
-        let claimed = reopened.find_and_claim(None, &[], &["fp1".into(), "fp2".into()]);
-        assert!(claimed.is_none(), "empty tools should not match non-empty archived tools");
-        let _ = reopened.entries.read().unwrap().get(sid);
-
-        // direct lookup: reload shows entry exists by checking a matching claim with correct tools
+        // Direct lookup: reload restores persisted entry from disk
         let meta_again = {
             let entries = reopened.entries.read().unwrap();
             assert!(entries.contains_key(sid));
             entries.get(sid).cloned()
         };
         assert!(meta_again.is_some());
+
+        // Claiming with changed tools (e.g. Write -> Ask profile switch) still matches the conversation prefix
+        let claimed = reopened.find_and_claim(None, &[], &["fp1".into(), "fp2".into()]);
+        assert_eq!(claimed.expect("should claim across tool change").0.acp_session_id, sid);
 
         fs::remove_dir_all(&tmp).ok();
     }
@@ -507,24 +518,36 @@ mod tests {
         a.committed_fingerprints = vec!["fp1".into()];
         store.archive_sync(a, &worker_home).unwrap();
 
-        // entry B: no key, same tools, committed [fp1, fp2] (longer prefix wins when incoming matches both)
+        // entry B: no key, tools, committed [fp1, fp2] (longer prefix wins)
         let mut b = make_meta("sess-b");
         b.session_key = None;
         b.tools = tools.clone();
         b.committed_fingerprints = vec!["fp1".into(), "fp2".into()];
         store.archive_sync(b, &worker_home).unwrap();
 
-        // non-matching tool list should claim nothing
-        let other_tools = vec![McpToolDef { name: "other".into(), description: None, input_schema: json!({}) }];
-        assert!(store.find_and_claim(None, &other_tools, &["fp1".into(), "fp2".into(), "fp3".into()]).is_none());
+        // entry C: no key, different tools, same prefix length as B (exact tool match wins tiebreaker)
+        let other_tools = vec![McpToolDef {
+            name: "other".into(),
+            description: None,
+            input_schema: json!({}),
+        }];
+        let mut c = make_meta("sess-c");
+        c.session_key = None;
+        c.tools = other_tools.clone();
+        c.committed_fingerprints = vec!["fp1".into(), "fp2".into()];
+        store.archive_sync(c, &worker_home).unwrap();
 
         // matching session key sk-A claims entry A only
         let claimed_a = store.find_and_claim(Some("sk-A"), &tools, &["fp1".into(), "fp9".into()]);
-        assert_eq!(claimed_a.unwrap().acp_session_id, "sess-a");
+        assert_eq!(claimed_a.unwrap().0.acp_session_id, "sess-a");
 
-        // now no entries for sk-B; sess-b (no key) still present and matches prefix rule with incoming len > committed len
-        let claimed_b = store.find_and_claim(None, &tools, &["fp1".into(), "fp2".into(), "fp3".into()]);
-        assert_eq!(claimed_b.unwrap().acp_session_id, "sess-b");
+        // exact tool match wins tiebreaker between B and C
+        let claimed_c = store.find_and_claim(None, &other_tools, &["fp1".into(), "fp2".into(), "fp3".into()]);
+        assert_eq!(claimed_c.unwrap().0.acp_session_id, "sess-c");
+
+        // remaining entry B still matches even when tools changed to empty (Write -> Ask)
+        let claimed_b = store.find_and_claim(None, &[], &["fp1".into(), "fp2".into(), "fp3".into()]);
+        assert_eq!(claimed_b.unwrap().0.acp_session_id, "sess-b");
 
         fs::remove_dir_all(&tmp).ok();
     }
@@ -634,7 +657,7 @@ mod tests {
         let claimed = store.find_and_claim(None, &meta.tools, &["fp1".into(), "fp9".into()]);
         assert!(claimed.is_some());
         assert!(store.entries.read().unwrap().get("sess-r").is_none());
-        store.restore_claim(claimed.unwrap());
+        store.restore_claim(claimed.unwrap().0);
         assert!(store.entries.read().unwrap().contains_key("sess-r"));
 
         fs::remove_dir_all(&tmp).ok();
@@ -680,15 +703,17 @@ mod tests {
         assert!(reopened.entries.read().unwrap().contains_key("sess-legacy"));
 
         let incoming = vec![
+            "sys:Updated system prompt after profile switch".to_string(),
             "usr:hello:att=0:img=0:aud=0:file=0:link=0:ref=0".to_string(),
             "ast:Internal thoughts.\n\n\n\n\nFinal answer.:tc=".to_string(),
             "usr:next:att=0:img=0:aud=0:file=0:link=0:ref=0".to_string(),
         ];
-        let claimed = reopened.find_and_claim(None, &meta.tools, &incoming);
-        assert_eq!(
-            claimed.expect("reasoning-folded prefix should match").acp_session_id,
-            "sess-reason"
-        );
+        // Also tests tool-list change (`&[]` vs archived `meta.tools`) + changed leading `sys:`
+        let (claimed, delta_start) = reopened
+            .find_and_claim(None, &[], &incoming)
+            .expect("reasoning-folded prefix with changed sys/tools should match");
+        assert_eq!(claimed.acp_session_id, "sess-reason");
+        assert_eq!(delta_start, 3);
 
         fs::remove_dir_all(&tmp).ok();
     }

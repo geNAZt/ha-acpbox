@@ -1501,6 +1501,79 @@ async fn test_nested_meta_system_prompt_reasoning_session_reuse_and_oversized_40
         "expected turn 3 to still reuse nested-sess-1, got: {raw3}"
     );
 
+    // Turn 4 (Zed profile switch Write -> Ask): different system prompt AND tools changed
+    // (from 0 -> 1 tool, then back to 0 tools) must STILL reuse nested-sess-1!
+    let parsed3: Value = serde_json::from_str(&raw3).expect("turn 3 json");
+    let content3 = parsed3["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or_default();
+    let reasoning3 = parsed3["choices"][0]["message"]["reasoning_content"]
+        .as_str()
+        .unwrap_or_default();
+    let zed_assistant_3 = format!("{reasoning3}\n\n\n{content3}");
+    let turn4_body = json!({
+        "model": "mock-model",
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        }],
+        "messages": [
+            {"role": "system", "content": "You are a helpful assistant (Write profile, Date: 2026-12-22)."},
+            {"role": "user", "content": "First question"},
+            {"role": "assistant", "content": zed_assistant_1},
+            {"role": "user", "content": "Second question"},
+            {"role": "assistant", "content": zed_assistant_2},
+            {"role": "user", "content": "Third question"},
+            {"role": "assistant", "content": zed_assistant_3},
+            {"role": "user", "content": "Fourth question with tools enabled"},
+        ],
+    });
+    let (status4, raw4) = post_chat(&gw, "", &turn4_body).await;
+    assert_eq!(status4, 200, "turn 4 (tools enabled + sys changed) failed: {raw4}");
+    let parsed4: Value = serde_json::from_str(&raw4).expect("turn 4 json");
+    let content4 = parsed4["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        content4.contains("sid=nested-sess-1 turn=4") && content4.contains("has_sys_tag=true"),
+        "expected turn 4 to reuse nested-sess-1 and emit MCP directive on 0->1 tool transition, got: {raw4}"
+    );
+
+    // Turn 5 (Write -> Ask: tools dropped back to 0 + shorter system prompt): still reuses nested-sess-1!
+    let reasoning4 = parsed4["choices"][0]["message"]["reasoning_content"]
+        .as_str()
+        .unwrap_or_default();
+    let zed_assistant_4 = format!("{reasoning4}\n\n\n{content4}");
+    let turn5_body = json!({
+        "model": "mock-model",
+        "messages": [
+            {"role": "system", "content": "You are a helpful assistant (Ask profile)."},
+            {"role": "user", "content": "First question"},
+            {"role": "assistant", "content": zed_assistant_1},
+            {"role": "user", "content": "Second question"},
+            {"role": "assistant", "content": zed_assistant_2},
+            {"role": "user", "content": "Third question"},
+            {"role": "assistant", "content": zed_assistant_3},
+            {"role": "user", "content": "Fourth question with tools enabled"},
+            {"role": "assistant", "content": zed_assistant_4},
+            {"role": "user", "content": "Fifth question in Ask mode"},
+        ],
+    });
+    let (status5, raw5) = post_chat(&gw, "", &turn5_body).await;
+    assert_eq!(status5, 200, "turn 5 (tools disabled + sys changed) failed: {raw5}");
+    let parsed5: Value = serde_json::from_str(&raw5).expect("turn 5 json");
+    let content5 = parsed5["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        content5.contains("sid=nested-sess-1 turn=5") && content5.contains("has_sys_tag=true"),
+        "expected turn 5 to reuse nested-sess-1 and emit tool-none directive on 1->0 tool transition, got: {raw5}"
+    );
+
     // Oversized fresh-session replay (mismatched history > 190,000 bytes) must also return 400
     // with an error explaining that history replay would be truncated.
     let huge_history = "h".repeat(acpbox_gateway::prompt::MAX_ACP_PROMPT_TEXT_BYTES + 1024);

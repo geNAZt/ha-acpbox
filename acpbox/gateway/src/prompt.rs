@@ -573,27 +573,70 @@ pub fn assistant_fingerprint_matches(
     strip_reasoning_wrapper(prefix) == reasoning
 }
 
-/// Check whether `committed` is a strict prefix of `incoming`, tolerating
-/// clients that include `last_assistant_reasoning` in the final committed
-/// assistant message.
+/// Match a committed conversation prefix against an incoming request's
+/// fingerprints, ignoring changes in leading `sys:` system prompts (clients
+/// like Zed regenerate `messages[0]` when profiles switch, `AGENTS.md`/skills
+/// change, or the date rolls over) and tolerating `last_assistant_reasoning`
+/// folded into the final committed assistant message.
+///
+/// Requires at least one non-system message in `committed` and strictly more
+/// non-system messages in `incoming`. Returns the index in `incoming` where
+/// the uncommitted delta begins.
+pub fn match_committed_prefix(
+    committed: &[String],
+    incoming: &[String],
+    last_assistant_reasoning: Option<&str>,
+) -> Option<usize> {
+    let committed_start = committed.iter().position(|fp| !fp.starts_with("sys:"))?;
+    let incoming_start = incoming.iter().position(|fp| !fp.starts_with("sys:"))?;
+
+    let c_conv = &committed[committed_start..];
+    let i_conv = &incoming[incoming_start..];
+    if c_conv.is_empty() || i_conv.len() <= c_conv.len() {
+        return None;
+    }
+    let last_idx = c_conv.len() - 1;
+    if last_idx > 0 && i_conv[..last_idx] != c_conv[..last_idx] {
+        return None;
+    }
+    if !assistant_fingerprint_matches(
+        &c_conv[last_idx],
+        &i_conv[last_idx],
+        last_assistant_reasoning,
+    ) {
+        return None;
+    }
+    Some(incoming_start + c_conv.len())
+}
+
+/// Match a suspended tool-turn's prefix against an incoming request (allowing
+/// exact-length retries as well as longer follow-ups), ignoring changes in
+/// leading `sys:` system prompts. Returns the index in `incoming` where any
+/// new delta messages begin (`incoming.len()` for an exact retry).
+pub fn match_suspended_prefix(suspended: &[String], incoming: &[String]) -> Option<usize> {
+    let suspended_start = suspended.iter().position(|fp| !fp.starts_with("sys:"))?;
+    let incoming_start = incoming.iter().position(|fp| !fp.starts_with("sys:"))?;
+
+    let s_conv = &suspended[suspended_start..];
+    let i_conv = &incoming[incoming_start..];
+    if s_conv.is_empty() || i_conv.len() < s_conv.len() {
+        return None;
+    }
+    if i_conv[..s_conv.len()] != s_conv[..] {
+        return None;
+    }
+    Some(incoming_start + s_conv.len())
+}
+
+/// Check whether `committed` is a strict prefix of `incoming`, ignoring leading
+/// `sys:` changes and tolerating clients that include `last_assistant_reasoning`
+/// in the final committed assistant message.
 pub fn fingerprints_match_prefix(
     committed: &[String],
     incoming: &[String],
     last_assistant_reasoning: Option<&str>,
 ) -> bool {
-    let committed_len = committed.len();
-    if committed_len == 0 || incoming.len() <= committed_len {
-        return false;
-    }
-    if committed_len > 1 && incoming[..committed_len - 1] != committed[..committed_len - 1] {
-        return false;
-    }
-    let last_idx = committed_len - 1;
-    assistant_fingerprint_matches(
-        &committed[last_idx],
-        &incoming[last_idx],
-        last_assistant_reasoning,
-    )
+    match_committed_prefix(committed, incoming, last_assistant_reasoning).is_some()
 }
 
 /// Safe UTF-8 byte budget for the text blocks of a single ACP `session/prompt`.
@@ -725,7 +768,7 @@ fn build_mcp_directive(
     let mut lines = vec![format!(
         "Caller-provided tools are available via the \"{MCP_SERVER_NAME}\" MCP server. \
          Whenever a tool is needed, invoke the matching tool from \"{MCP_SERVER_NAME}\" directly. \
-         Do NOT use built-in local workspace, filesystem, or terminal tools—the caller's \
+         Do NOT use built-in local workspace, filesystem, terminal, or schedule/timer tools—the caller's \
          environment is remote and only accessible through \"{MCP_SERVER_NAME}\"."
     )];
 
@@ -1071,6 +1114,27 @@ pub fn build_delta_acp_blocks_with_options(
     parallel_tool_calls: Option<bool>,
     response_format: Option<&Value>,
 ) -> Vec<Value> {
+    build_delta_acp_blocks_with_tool_transition(
+        delta,
+        with_mcp_tools,
+        with_mcp_tools,
+        tool_choice,
+        parallel_tool_calls,
+        response_format,
+    )
+}
+
+/// Like [`build_delta_acp_blocks_with_options`], but also handles transitions
+/// where a continued/restored session switches between tool-enabled and
+/// tool-less turns (e.g. Zed Write <-> Ask profile switches).
+pub fn build_delta_acp_blocks_with_tool_transition(
+    delta: &[NormalizedMessage],
+    prev_had_mcp_tools: bool,
+    with_mcp_tools: bool,
+    tool_choice: Option<&Value>,
+    parallel_tool_calls: Option<bool>,
+    response_format: Option<&Value>,
+) -> Vec<Value> {
     let mut blocks = Vec::new();
 
     let mut extra_directives = Vec::new();
@@ -1081,12 +1145,24 @@ pub fn build_delta_acp_blocks_with_options(
             }
         }
     }
-    if is_tool_choice_none(tool_choice)
-        || is_tool_choice_required(tool_choice)
-        || forced_tool_name(tool_choice).is_some()
+    let tools_disabled = prev_had_mcp_tools && !with_mcp_tools;
+    let tools_enabled = !prev_had_mcp_tools && with_mcp_tools;
+    let none_choice = json!("none");
+    let effective_tool_choice = if tools_disabled && tool_choice.is_none() {
+        Some(&none_choice)
+    } else {
+        tool_choice
+    };
+    if tools_disabled
+        || tools_enabled
+        || is_tool_choice_none(effective_tool_choice)
+        || is_tool_choice_required(effective_tool_choice)
+        || forced_tool_name(effective_tool_choice).is_some()
         || parallel_tool_calls == Some(false)
     {
-        if let Some(d) = build_mcp_directive(with_mcp_tools, tool_choice, parallel_tool_calls) {
+        if let Some(d) =
+            build_mcp_directive(with_mcp_tools, effective_tool_choice, parallel_tool_calls)
+        {
             extra_directives.push(d);
         }
     }
@@ -1872,6 +1948,80 @@ mod tests {
             &incoming_ok[..3],
             Some(reasoning)
         ));
+
+        // Changed leading system prompt (e.g. Zed Write -> Ask profile switch,
+        // AGENTS.md edit, or midnight date rollover) must STILL match.
+        let mut incoming_changed_sys = incoming_ok.clone();
+        incoming_changed_sys[0] = "sys:Be helpful (Ask profile, Today's Date: 2026-12-22)".into();
+        assert_eq!(
+            match_committed_prefix(&committed, &incoming_changed_sys, Some(reasoning)),
+            Some(3)
+        );
+
+        // System-only committed prefix must never match.
+        assert_eq!(
+            match_committed_prefix(&["sys:only".into()], &incoming_ok, None),
+            None
+        );
+
+        // Suspended prefix matches exact retries and follow-ups even when leading `sys:` changed.
+        let suspended = vec![
+            "sys:Old system".to_string(),
+            "usr:run tool:att=0:img=0:aud=0:file=0:link=0:ref=0".to_string(),
+        ];
+        assert_eq!(
+            match_suspended_prefix(
+                &suspended,
+                &[
+                    "sys:New system".to_string(),
+                    "usr:run tool:att=0:img=0:aud=0:file=0:link=0:ref=0".to_string(),
+                ]
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            match_suspended_prefix(
+                &suspended,
+                &[
+                    "sys:New system".to_string(),
+                    "usr:run tool:att=0:img=0:aud=0:file=0:link=0:ref=0".to_string(),
+                    "usr:c:att=0:img=0:aud=0:file=0:link=0:ref=0".to_string(),
+                ]
+            ),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn delta_blocks_emit_directives_on_tool_transitions_and_prohibit_timers() {
+        let delta = vec![NormalizedMessage::User {
+            text: "answer in text only".into(),
+            attachments: vec![],
+        }];
+
+        // Write (tools) -> Ask (no tools): emits tool_choice "none" directive.
+        let blocks_off = build_delta_acp_blocks_with_tool_transition(
+            &delta, true, false, None, None, None,
+        );
+        let text_off: String = blocks_off
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text_off.contains("do NOT invoke any tools"));
+        assert!(text_off.contains("answer in text only"));
+
+        // Ask (no tools) -> Write (tools): re-emits MCP directive including schedule/timer prohibition.
+        let blocks_on = build_delta_acp_blocks_with_tool_transition(
+            &delta, false, true, None, None, None,
+        );
+        let text_on: String = blocks_on
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text_on.contains(MCP_SERVER_NAME));
+        assert!(text_on.contains("schedule/timer"));
     }
 
     #[test]
